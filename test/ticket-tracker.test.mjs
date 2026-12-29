@@ -430,3 +430,100 @@ test("Stop hook respects continuationActive, catches IN_PROGRESS, catches follow
     fs.rmSync(binDir, { recursive: true, force: true });
   }
 });
+
+test("Yanluo 1.3+ map --json --with-status gap sync and injected AGENTS.md map detection", () => {
+  const dir = mkTempDir("yanluo-map");
+  const binDir = mkTempDir("yanluo-map-bin");
+  try {
+    fs.writeFileSync(path.join(dir, "yanluo.config.json"), "{}\n");
+    fs.writeFileSync(path.join(dir, "yanluo.snapshot.json"), "{}\n");
+    fs.writeFileSync(
+      path.join(dir, "AGENTS.md"),
+      "# Map\n<!-- yanluo:map:start -->\n- Dashboard\n<!-- yanluo:map:end -->\n"
+    );
+
+    const mapPayload = JSON.stringify({
+      schema_version: 1,
+      mode: "hydrated",
+      commands: {
+        check: "yanluo check .",
+        check_snapshot: "yanluo check . --snapshot",
+      },
+      domains: [
+        {
+          name: "Dashboard",
+          verify_commands: ["yanluo verify . --driver browser --only-route /dashboard"],
+        },
+      ],
+      status: {
+        spec_valid: true,
+        ui_static_valid: true,
+        overall_passed: true,
+        coverage_percent: 50,
+        top_gaps: [
+          {
+            priority: "high",
+            category: "story",
+            domain: "Dashboard",
+            title: 'Domain "Dashboard" has no real browser @story',
+            path: "src/app/dashboard/page.tsx",
+          },
+        ],
+        failures: [],
+      },
+    });
+    const mapPayloadFile = path.join(binDir, "map.json");
+    fs.writeFileSync(mapPayloadFile, mapPayload, "utf8");
+
+    let mapBin;
+    if (process.platform === "win32") {
+      mapBin = path.join(binDir, "mock-yanluo-map.cmd");
+      fs.writeFileSync(
+        mapBin,
+        `@echo off\r\nif "%1"=="--version" (echo yanluo 1.3.0 & exit /b 0)\r\nif "%1"=="map" (type "${mapPayloadFile}" & exit /b 0)\r\nexit /b 0\r\n`,
+        "utf8"
+      );
+    } else {
+      mapBin = path.join(binDir, "mock-yanluo-map.sh");
+      fs.writeFileSync(
+        mapBin,
+        `#!/usr/bin/env sh\nif [ "$1" = "--version" ]; then echo "yanluo 1.3.0"; exit 0; fi\nif [ "$1" = "map" ]; then cat "${mapPayloadFile}"; exit 0; fi\nexit 0\n`,
+        { mode: 0o755 }
+      );
+    }
+
+    // SessionStart detects injected map in AGENTS.md
+    const startOut = runHook(
+      HOOK_START,
+      { workspacePaths: [dir], cwd: dir },
+      { YANLUO_BIN: mapBin }
+    );
+    const startMsg = startOut.injectSteps[0].systemMessage.systemMessage;
+    assert.match(startMsg, /codebase map: AGENTS\.md/);
+
+    // sync-yanluo --include-gaps imports top_gaps with domain verify command
+    const synced = JSON.parse(
+      runCli(["sync-yanluo", "--cwd", dir, "--include-gaps", "--json"], {
+        YANLUO_BIN: mapBin,
+      })
+    );
+    assert.deepEqual(synced.added, ["T-001"]);
+
+    const listed = JSON.parse(runCli(["list", "--cwd", dir, "--json"]));
+    assert.equal(listed.tickets.length, 1);
+    assert.equal(listed.tickets[0].fields.priority, "P2");
+    assert.match(listed.tickets[0].fields.verify, /--only-route \/dashboard/);
+    assert.match(listed.tickets[0].fields.ref, /src\/app\/dashboard\/page\.tsx/);
+
+    // Second run with --include-gaps is idempotent
+    const synced2 = JSON.parse(
+      runCli(["sync-yanluo", "--cwd", dir, "--include-gaps", "--json"], {
+        YANLUO_BIN: mapBin,
+      })
+    );
+    assert.equal(synced2.added.length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});

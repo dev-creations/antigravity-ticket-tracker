@@ -23,6 +23,8 @@ import {
   discoverYanluoGaps,
   findUnsyncedFailures,
   readLastRun,
+  runYanluoCheckRaw,
+  runYanluoMapJson,
 } from "./lib/yanluo.mjs";
 
 function parseArgs(argv) {
@@ -354,7 +356,69 @@ function cmdSyncYanluo(workspaceRoot, flags) {
   }
 
   const lastRun = readLastRun(yanluo);
-  const failures = Array.isArray(lastRun?.failures) ? lastRun.failures : [];
+  const liveCheck = yanluo.binaryAvailable
+    ? runYanluoCheckRaw(workspaceRoot, yanluo, config)
+    : { ran: false, diagnostics: [] };
+  const mapData =
+    flags["include-gaps"] || !lastRun
+      ? runYanluoMapJson(workspaceRoot, yanluo)
+      : null;
+
+  const liveCheckFailures =
+    liveCheck.ran && !liveCheck.passed && Array.isArray(liveCheck.diagnostics)
+      ? liveCheck.diagnostics.map((d) => {
+          const code = d.code || d.blame || "CHECK_ERR";
+          const loc = d.location?.file
+            ? `${d.location.file}:${d.location.line || 1}`
+            : "";
+          const msg = d.message || d.title || code;
+          const slug = msg
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "_")
+            .replace(/^_|_$/g, "")
+            .slice(0, 40);
+          return {
+            engine: "model-checker",
+            scenario_id: loc ? `${code}:${loc}` : `${code}:${slug || "check"}`,
+            title: `${code}${d.message ? ` — ${d.message}` : ""}`,
+            route: loc,
+            blame: d.blame || liveCheck.primaryBlame || "SPEC_DEFECT",
+            failed_checks: d.hint ? [msg, `Hint: ${d.hint}`] : [msg],
+            repro_command: yanluo.hasSnapshot
+              ? "yanluo check . --snapshot"
+              : "yanluo check .",
+          };
+        })
+      : [];
+
+  const mapFailures = Array.isArray(mapData?.status?.failures)
+    ? mapData.status.failures.map((mf) => ({
+        engine: mf.engine || "yanluo",
+        scenario_id: mf.target || mf.title || "unknown",
+        title: mf.title || mf.target || "Yanluo check",
+        route: mf.target || "",
+        blame: mf.blame || "FAIL",
+        failed_checks: mf.detail ? [mf.detail] : [],
+        repro_command: mf.repro_command || null,
+      }))
+    : [];
+
+  const mergedFailures = [];
+  const seenKeys = new Set();
+  const baseFailures =
+    Array.isArray(lastRun?.failures) && lastRun.failures.length > 0
+      ? [...liveCheckFailures, ...lastRun.failures]
+      : [...liveCheckFailures, ...mapFailures];
+
+  for (const f of baseFailures) {
+    const k = buildYanluoSyncKey(f);
+    if (!seenKeys.has(k)) {
+      seenKeys.add(k);
+      mergedFailures.push(f);
+    }
+  }
+  const failures = mergedFailures;
+
   const added = [];
   const updated = [];
   const resolved = [];
@@ -368,9 +432,10 @@ function cmdSyncYanluo(workspaceRoot, flags) {
     const blame = f.blame || "FAIL";
     const route = f.route ? ` on ${f.route}` : "";
     const title = `[${blame}] Fix ${f.title || f.scenario_id || "Yanluo check"}${route}`;
-    const checksText = Array.isArray(f.failed_checks) && f.failed_checks.length > 0
-      ? f.failed_checks.slice(0, 3).join("; ")
-      : "See .yanluo/logs/failures.md";
+    const checksText =
+      Array.isArray(f.failed_checks) && f.failed_checks.length > 0
+        ? f.failed_checks.slice(0, 3).join("; ")
+        : "See .yanluo/logs/failures.md";
     const refParts = [];
     if (f.route) refParts.push(`target: ${f.route}`);
     if (f.screenshot_file) refParts.push(`screenshot: ${f.screenshot_file}`);
@@ -416,31 +481,42 @@ function cmdSyncYanluo(workspaceRoot, flags) {
     }
   }
 
-  // Optional coverage gap import
+  // Optional coverage gap import (powered by `yanluo map . --json --with-status`)
   if (flags["include-gaps"]) {
-    const gaps = discoverYanluoGaps(workspaceRoot, yanluo);
+    const gaps = discoverYanluoGaps(workspaceRoot, yanluo, mapData);
     for (const g of gaps.slice(0, 10)) {
-      const sev = String(g.severity || g.priority || "").toLowerCase();
-      if (sev && !["high", "medium", "p0", "p1"].includes(sev)) continue;
-      const target = g.target || g.route || g.file_path || g.title || "unknown";
-      const syncKey = `yanluo:gap:${String(target).replace(/\s+/g, "_")}`;
+      const sev = String(g.priority || "").toLowerCase();
+      if (sev && !["high", "medium", "p0", "p1", "p2"].includes(sev)) continue;
+      const target = g.path || g.title || "unknown";
+      const category = String(g.category || "gap").toLowerCase();
+      const syncKey = `yanluo:gap:${category}:${String(target).replace(/\s+/g, "_")}`;
       const exists = doc.tickets.some(
         (t) => t.fields.source === syncKey && t.fields.status !== "DONE"
       );
       if (exists) continue;
 
+      const checkBase = yanluo.hasSnapshot
+        ? "yanluo check . --snapshot"
+        : "yanluo check .";
+      const verifyCmd =
+        g.verifyCommand && !g.verifyCommand.startsWith("yanluo check")
+          ? `\`${checkBase} && ${g.verifyCommand}\``
+          : `\`${g.verifyCommand || checkBase}\``;
+
       const ticket = {
         id: nextTicketId(doc.tickets),
-        title: `[COVERAGE] Add Yanluo contract for ${target}`,
+        title: `[COVERAGE:${category}] ${g.title}`,
         fields: {
           status: "OPEN",
-          priority: "P3",
+          priority: sev === "high" ? "P2" : "P3",
           source: syncKey,
-          outcome: `Cover ${target} with an appropriate co-located Yanluo contract (@story, @http, @ui.action, or @case)`,
-          constraints: "Co-locate contracts in source files; do not alter existing passing contracts",
-          verify: `\`${yanluo.hasSnapshot ? "yanluo check . --snapshot" : "yanluo check ."}\``,
+          outcome: `Close coverage gap (${category}) for ${target} in domain ${g.domain} with a co-located Yanluo contract`,
+          constraints:
+            "Co-locate contracts in source files; do not alter existing passing contracts",
+          verify: verifyCmd,
           budget: "30 min · diff <= 250 lines",
-          notes: g.detail || g.reason || g.message || "Discovered via Yanluo coverage gap analysis.",
+          ref: g.path ? `file: ${g.path} · domain: ${g.domain}` : `domain: ${g.domain}`,
+          notes: `Imported from yanluo map --json --with-status (priority: ${g.priority})`,
         },
         extraLines: [],
       };
@@ -449,26 +525,35 @@ function cmdSyncYanluo(workspaceRoot, flags) {
     }
   }
 
-  // Detect previously tracked Yanluo failure tickets that now pass in last-run.json
-  if (lastRun) {
-    for (const t of doc.tickets) {
-      const src = t.fields.source || "";
-      if (
-        src.startsWith("yanluo:") &&
-        !src.startsWith("yanluo:gap:") &&
-        t.fields.status !== "DONE" &&
-        !activeFailureKeys.has(src)
-      ) {
-        if (flags["resolve-passing"] && lastRun.passed) {
-          t.fields.status = "DONE";
-          t.fields.notes = `Resolved in Yanluo run (${new Date(
-            lastRun.timestamp_ms || Date.now()
-          ).toISOString()})`;
-          resolved.push(t.id);
-        } else {
-          passingCandidates.push(t.id);
-        }
-      }
+  // Detect previously tracked Yanluo failure tickets that now pass
+  for (const t of doc.tickets) {
+    const src = t.fields.source || "";
+    if (
+      !src.startsWith("yanluo:") ||
+      src.startsWith("yanluo:gap:") ||
+      t.fields.status === "DONE" ||
+      activeFailureKeys.has(src)
+    ) {
+      continue;
+    }
+
+    const isStaticModelTicket = src.startsWith("yanluo:model-checker:");
+    const verifiedByLiveCheck = isStaticModelTicket && liveCheck.ran && liveCheck.passed;
+    const verifiedByLastRun = Boolean(lastRun);
+
+    if (!verifiedByLiveCheck && !verifiedByLastRun) continue;
+
+    if (
+      flags["resolve-passing"] &&
+      (verifiedByLiveCheck || (verifiedByLastRun && lastRun.passed))
+    ) {
+      t.fields.status = "DONE";
+      t.fields.notes = `Resolved in Yanluo run (${new Date(
+        (lastRun && lastRun.timestamp_ms) || Date.now()
+      ).toISOString()})`;
+      resolved.push(t.id);
+    } else {
+      passingCandidates.push(t.id);
     }
   }
 

@@ -24,7 +24,7 @@ node "<plugin-root>/scripts/tickets.mjs" sync-yanluo --cwd "<workspace-root>" --
 
 - `--dry-run` — Preview what would be added, updated, or resolved without modifying `Tickets.md`.
 - `--resolve-passing` — When the latest Yanluo run passed (`passed: true`) and previously tracked `yanluo:*` tickets no longer fail, mark them `DONE` with a timestamped verification note.
-- `--include-gaps` — Also query `yanluo discover . --json` (if `yanluo` is installed) and add high-priority uncovered pages/APIs as `P3` tickets.
+- `--include-gaps` — Also query `yanluo map . --json --with-status` (if `yanluo` 1.3+ is installed) and import `status.top_gaps` (high/medium coverage gaps with domain verify commands) as `P2`/`P3` tickets.
 
 ## Blame-Layer Triage Order
 

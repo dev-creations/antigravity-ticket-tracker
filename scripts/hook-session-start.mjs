@@ -67,6 +67,8 @@ function main() {
       parts.push(
         `codebase map: ${path.relative(workspaceRoot, yanluo.codebaseMapPath).replace(/\\/g, "/")}`
       );
+    } else if (yanluo.binaryAvailable) {
+      parts.push("run `yanluo map .` for a compact codebase map");
     }
     if (lastRun) {
       const failed = Number(lastRun.failed_checks || 0);

@@ -70,9 +70,9 @@ The Yanluo integration activates **automatically and only** in repositories that
 
 When Yanluo is detected:
 
-1. **`SessionStart` Hook** reports the latest Yanluo run status, primary blame layer, unsynced failure count, and points to `.yanluo/codebase-map.md` (if present).
+1. **`SessionStart` Hook** reports the latest Yanluo run status, primary blame layer, unsynced failure count, and points to `.yanluo/codebase-map.md` or an injected `<!-- yanluo:map:start -->` section in `AGENTS.md`/`GEMINI.md` (or suggests `yanluo map .`).
 2. **`Stop` Hook Gate** runs `yanluo check .` (plus `--snapshot` when `yanluo.snapshot.json` exists) whenever code/contract files changed and `yanluo` is installed on `PATH`. If a `SPEC_DEFECT`, `SNAPSHOT_DRIFT`, or `UI_STATIC_DEFECT` occurs, it prevents stopping until fixed or explicitly parked.
-3. **`/tickets-sync-yanluo`** imports `.yanluo/logs/last-run.json` failures into `Tickets.md` with deduplicated `source: yanluo:<engine>:<scenario_id>` keys, blame-based priority (`P0` for `SPEC_DEFECT`/`SNAPSHOT_DRIFT`, `P1` for UI/HTTP defects, `P2` for browser defects), and runnable `verify` commands (respecting custom `storage.logs_dir` and `base_url` in `yanluo.config.json`).
+3. **`/tickets-sync-yanluo`** imports `.yanluo/logs/last-run.json` failures (and with `--include-gaps`, `status.top_gaps` from `yanluo map . --json --with-status` including domain verify commands) into `Tickets.md` with deduplicated `source: yanluo:...` keys, blame-based priority (`P0` for `SPEC_DEFECT`/`SNAPSHOT_DRIFT`, `P1` for UI/HTTP defects, `P2` for browser defects), and runnable `verify` commands (respecting custom `storage.logs_dir` and `base_url` in `yanluo.config.json`).
 
 ---
 

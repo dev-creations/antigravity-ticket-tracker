@@ -61,18 +61,21 @@ function main() {
   const reasons = [];
 
   // 1. Optional Yanluo static/snapshot gate when code or contracts changed.
+  let gateFailed = false;
   if (yanluo.detected && git.codeChangedFiles.length > 0) {
     const gate = runYanluoCheckGate(workspaceRoot, yanluo, config);
     if (gate.ran && !gate.passed) {
+      gateFailed = true;
+      const blameTag = gate.primaryBlame ? ` [${gate.primaryBlame}]` : "";
       reasons.push(
-        `Yanluo gate failed (\`${gate.command}\`): ${gate.summary}. ` +
-          `Fix the upstream defect without weakening contracts, or park a ticket in ${ticketsFileName} explaining the blocker.`
+        `Yanluo gate failed${blameTag} (\`${gate.command}\`): ${gate.summary}. ` +
+          `Fix the upstream defect without weakening contracts, or sync/park it in ${ticketsFileName} (via /tickets-sync-yanluo).`
       );
     }
   }
 
-  // 2. Unsynced Yanluo failures from a fresh run.
-  if (yanluo.detected) {
+  // 2. Unsynced Yanluo failures from a fresh run (skip duplicate nag when step 1 already triggered).
+  if (yanluo.detected && !gateFailed) {
     const lastRun = readLastRun(yanluo);
     const unsynced = findUnsyncedFailures(doc.tickets, lastRun);
     const freshLog = wasRecentlyModified(yanluo.lastRunJsonPath, 180_000);
