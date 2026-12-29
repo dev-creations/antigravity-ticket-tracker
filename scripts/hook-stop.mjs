@@ -1,0 +1,129 @@
+import fs from "node:fs";
+import path from "node:path";
+import {
+  getGitStatus,
+  getTicketsFilePath,
+  hasUnresolvedFollowUpCues,
+  loadConfig,
+  readLastAssistantMessage,
+  readStdinJson,
+  resolveWorkspaceRoot,
+} from "./lib/workspace.mjs";
+import { loadTicketsFile } from "./lib/parser.mjs";
+import {
+  detectYanluo,
+  findUnsyncedFailures,
+  readLastRun,
+  runYanluoCheckGate,
+} from "./lib/yanluo.mjs";
+
+function wasRecentlyModified(filePath, windowMs = 90_000) {
+  try {
+    if (!fs.existsSync(filePath)) return false;
+    const stat = fs.statSync(filePath);
+    return Date.now() - stat.mtimeMs <= windowMs;
+  } catch {
+    return false;
+  }
+}
+
+function main() {
+  const payload = readStdinJson();
+
+  // Never loop: if a Stop hook already forced one continuation in this turn, allow stop.
+  if (payload.continuationActive === true) {
+    process.stdout.write("{}\n");
+    return;
+  }
+
+  // Only inspect normal turn completions, never cancellations, errors, or budget stops.
+  if (
+    payload.terminationReason &&
+    payload.terminationReason !== "NO_TOOL_CALL"
+  ) {
+    process.stdout.write("{}\n");
+    return;
+  }
+
+  const workspaceRoot = resolveWorkspaceRoot(payload);
+  if (!workspaceRoot) {
+    process.stdout.write("{}\n");
+    return;
+  }
+
+  const config = loadConfig(workspaceRoot);
+  const ticketsPath = getTicketsFilePath(workspaceRoot, config);
+  const ticketsFileName = path.basename(ticketsPath);
+  const { exists, doc } = loadTicketsFile(ticketsPath);
+  const git = getGitStatus(workspaceRoot, ticketsFileName);
+  const yanluo = detectYanluo(workspaceRoot, config);
+
+  const reasons = [];
+
+  // 1. Optional Yanluo static/snapshot gate when code or contracts changed.
+  if (yanluo.detected && git.codeChangedFiles.length > 0) {
+    const gate = runYanluoCheckGate(workspaceRoot, yanluo, config);
+    if (gate.ran && !gate.passed) {
+      reasons.push(
+        `Yanluo gate failed (\`${gate.command}\`): ${gate.summary}. ` +
+          `Fix the upstream defect without weakening contracts, or park a ticket in ${ticketsFileName} explaining the blocker.`
+      );
+    }
+  }
+
+  // 2. Unsynced Yanluo failures from a fresh run.
+  if (yanluo.detected) {
+    const lastRun = readLastRun(yanluo);
+    const unsynced = findUnsyncedFailures(doc.tickets, lastRun);
+    const freshLog = wasRecentlyModified(yanluo.lastRunJsonPath, 180_000);
+    if (unsynced.length > 0 && (freshLog || git.codeChangedFiles.length > 0)) {
+      reasons.push(
+        `Yanluo recorded ${unsynced.length} failing check(s) in .yanluo/logs/last-run.json not yet tracked in ${ticketsFileName}. ` +
+          `Sync them into ${ticketsFileName} (via /tickets-sync-yanluo or scripts/tickets.mjs sync-yanluo) before finishing.`
+      );
+    }
+  }
+
+  // 3. Ticket hygiene checks (low-noise).
+  if (config.stopReminder) {
+    const inProgress = exists
+      ? doc.tickets.filter((t) => t.fields.status === "IN_PROGRESS")
+      : [];
+
+    if (inProgress.length > 0) {
+      const ids = inProgress.map((t) => t.id).join(", ");
+      reasons.push(
+        `Ticket(s) ${ids} are still marked IN_PROGRESS in ${ticketsFileName}. ` +
+          `Update them to DONE (with verify proof) or PARKED (with blocker & decision needed) before stopping.`
+      );
+    } else if (
+      git.changedFiles.length > 0 &&
+      !wasRecentlyModified(ticketsPath, 90_000)
+    ) {
+      const lastMsg = readLastAssistantMessage(payload.transcriptPath);
+      if (hasUnresolvedFollowUpCues(lastMsg)) {
+        reasons.push(
+          `Your response mentions follow-up items, TODOs, or blockers while code changed, ` +
+            `but ${ticketsFileName} was not updated. Persist any real open items into ${ticketsFileName} in the 4-field format (or conclude if none remain).`
+        );
+      }
+    }
+  }
+
+  if (reasons.length === 0) {
+    process.stdout.write("{}\n");
+    return;
+  }
+
+  const out = {
+    decision: "continue",
+    reason: reasons.join("\n\n"),
+  };
+  process.stdout.write(`${JSON.stringify(out)}\n`);
+}
+
+try {
+  main();
+} catch {
+  process.stdout.write("{}\n");
+}

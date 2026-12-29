@@ -1,0 +1,432 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+
+import {
+  countByStatus,
+  nextTicketId,
+  parseTicketsMarkdown,
+  serializeTicketsMarkdown,
+  sortTicketsForTriage,
+} from "../scripts/lib/parser.mjs";
+
+const PLUGIN_ROOT = path.resolve(import.meta.dirname, "..");
+const CLI = path.join(PLUGIN_ROOT, "scripts", "tickets.mjs");
+const HOOK_START = path.join(PLUGIN_ROOT, "scripts", "hook-session-start.mjs");
+const HOOK_STOP = path.join(PLUGIN_ROOT, "scripts", "hook-stop.mjs");
+
+function mkTempDir(prefix) {
+  return fs.mkdtempSync(path.join(os.tmpdir(), `tt-${prefix}-`));
+}
+
+function runCli(args, env = {}) {
+  return execFileSync(process.execPath, [CLI, ...args], {
+    cwd: PLUGIN_ROOT,
+    encoding: "utf8",
+    env: { ...process.env, ...env },
+  });
+}
+
+function runHook(hookScript, stdinObj, env = {}) {
+  const out = execFileSync(process.execPath, [hookScript], {
+    cwd: PLUGIN_ROOT,
+    input: JSON.stringify(stdinObj),
+    encoding: "utf8",
+    env: { ...process.env, ...env },
+  });
+  return JSON.parse(out.trim());
+}
+
+function initGitRepo(dir) {
+  execFileSync("git", ["init", "-q"], { cwd: dir });
+  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
+  execFileSync("git", ["config", "user.name", "Test User"], { cwd: dir });
+  fs.writeFileSync(path.join(dir, "index.js"), "export const x = 1;\n");
+  execFileSync("git", ["add", "."], { cwd: dir });
+  execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: dir });
+}
+
+function createMockYanluoBin(dir, mode = "fail") {
+  if (process.platform === "win32") {
+    const binPath = path.join(dir, `mock-yanluo-${mode}.cmd`);
+    const body =
+      mode === "pass"
+        ? `@echo off\r\nif "%1"=="--version" (echo yanluo 0.5.0 & exit /b 0)\r\necho {"passed":true}\r\nexit /b 0\r\n`
+        : `@echo off\r\nif "%1"=="--version" (echo yanluo 0.5.0 & exit /b 0)\r\necho {"diagnostics":[{"severity":"Error","code":"YANLUO008","blame":"SPEC_DEFECT","message":"Contradictory @always invariant","location":{"file":"src/auth.ts","line":12}}]}\r\nexit /b 1\r\n`;
+    fs.writeFileSync(binPath, body, "utf8");
+    return binPath;
+  }
+  const binPath = path.join(dir, `mock-yanluo-${mode}.sh`);
+  const body =
+    mode === "pass"
+      ? `#!/usr/bin/env sh\nif [ "$1" = "--version" ]; then echo "yanluo 0.5.0"; exit 0; fi\necho '{"passed":true}'\nexit 0\n`
+      : `#!/usr/bin/env sh\nif [ "$1" = "--version" ]; then echo "yanluo 0.5.0"; exit 0; fi\necho '{"diagnostics":[{"severity":"Error","code":"YANLUO008","blame":"SPEC_DEFECT","message":"Contradictory @always invariant","location":{"file":"src/auth.ts","line":12}}]}'\nexit 1\n`;
+  fs.writeFileSync(binPath, body, { mode: 0o755 });
+  return binPath;
+}
+
+test("parser round-trips Tickets.md and preserves custom preamble & extra lines", () => {
+  const sample = `# Project Tickets
+
+Custom note line.
+
+## T-002 - Fix race condition
+- **status:** PARKED
+- **priority:** P1
+- **source:** manual
+- **outcome:** Double-click submits once
+- **constraints:** Do not touch API
+- **verify:** \`npm test -- form\`
+- **budget:** 30 min · diff <= 200 lines
+- **notes:** Waiting on UX decision
+  Extra indented detail
+
+## T-001 · Initial setup
+- status: done
+- priority: P2
+- verify: \`npm test\`
+`;
+
+  const doc = parseTicketsMarkdown(sample);
+  assert.equal(doc.tickets.length, 2);
+  assert.equal(nextTicketId(doc.tickets), "T-003");
+  assert.deepEqual(countByStatus(doc.tickets), {
+    total: 2,
+    OPEN: 0,
+    IN_PROGRESS: 0,
+    PARKED: 1,
+    NEEDS_DECISION: 0,
+    DONE: 1,
+  });
+
+  const sorted = sortTicketsForTriage(doc.tickets);
+  assert.equal(sorted[0].id, "T-002");
+  assert.equal(sorted[1].id, "T-001");
+
+  const reserialized = serializeTicketsMarkdown(doc);
+  assert.match(reserialized, /Custom note line\./);
+  assert.match(reserialized, /Extra indented detail/);
+  assert.match(reserialized, /## T-002 · Fix race condition/);
+});
+
+test("CLI add/list/next/update lifecycle and auto NEEDS_DECISION without verify", () => {
+  const dir = mkTempDir("cli");
+  try {
+    // Ticket without verify -> automatically NEEDS_DECISION
+    const addVague = JSON.parse(
+      runCli([
+        "add",
+        "--cwd",
+        dir,
+        "--title",
+        "Improve onboarding flow",
+        "--priority",
+        "P1",
+        "--json",
+      ])
+    );
+    assert.equal(addVague.ticket.id, "T-001");
+    assert.equal(addVague.ticket.fields.status, "NEEDS_DECISION");
+
+    // Ticket with verify -> OPEN
+    const addConcrete = JSON.parse(
+      runCli([
+        "add",
+        "--cwd",
+        dir,
+        "--title",
+        "Fix billing tax rounding",
+        "--priority",
+        "P0",
+        "--outcome",
+        "All tax rounding tests pass",
+        "--verify",
+        "`npm test -- tax`",
+        "--json",
+      ])
+    );
+    assert.equal(addConcrete.ticket.id, "T-002");
+    assert.equal(addConcrete.ticket.fields.status, "OPEN");
+
+    // Deduplication on identical title
+    const addDup = JSON.parse(
+      runCli([
+        "add",
+        "--cwd",
+        dir,
+        "--title",
+        "Fix billing tax rounding",
+        "--notes",
+        "Updated note",
+        "--json",
+      ])
+    );
+    assert.equal(addDup.action, "updated_existing");
+    assert.equal(addDup.ticket.id, "T-002");
+
+    // `next` picks T-002 (OPEN with verify)
+    const nextRes = JSON.parse(runCli(["next", "--cwd", dir, "--json"]));
+    assert.equal(nextRes.ticket.id, "T-002");
+
+    // `update` transitions to DONE
+    const upd = JSON.parse(
+      runCli([
+        "update",
+        "T-002",
+        "--cwd",
+        dir,
+        "--status",
+        "DONE",
+        "--notes",
+        "Verified exit 0",
+        "--json",
+      ])
+    );
+    assert.equal(upd.ticket.fields.status, "DONE");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("sync-yanluo imports failures idempotently, enriches base_url, and resolves when passing", () => {
+  const dir = mkTempDir("yanluo-sync");
+  try {
+    fs.writeFileSync(
+      path.join(dir, "yanluo.config.json"),
+      JSON.stringify({
+        schema_version: 2,
+        storage: { dir: ".yanluo", logs_dir: ".yanluo/custom-logs" },
+        plugins: {
+          engines: [
+            { id: "http-api", kind: "http-api", base_url: "http://localhost:4000" },
+            { id: "browser-e2e", kind: "browser", base_url: "http://localhost:3000" },
+          ],
+        },
+      })
+    );
+    fs.writeFileSync(path.join(dir, "yanluo.snapshot.json"), "{}\n");
+    const logsDir = path.join(dir, ".yanluo", "custom-logs");
+    fs.mkdirSync(logsDir, { recursive: true });
+
+    const lastRunPath = path.join(logsDir, "last-run.json");
+    fs.writeFileSync(
+      lastRunPath,
+      JSON.stringify({
+        project_name: "demo",
+        timestamp_ms: Date.now(),
+        passed: false,
+        primary_blame: "SPEC_DEFECT",
+        total_checks: 5,
+        passed_checks: 3,
+        failed_checks: 2,
+        failures: [
+          {
+            engine: "model-checker",
+            scenario_id: "YANLUO008",
+            title: "YANLUO008",
+            route: "src/session.ts:14",
+            blame: "SPEC_DEFECT",
+            failed_checks: ["Contradictory @always invariant"],
+            repro_command: "yanluo check . --json",
+          },
+          {
+            engine: "http-api",
+            scenario_id: "http::POST_/api/orders",
+            title: "POST /api/orders (unauthorized)",
+            route: "/api/orders",
+            blame: "BACKEND_DEFECT",
+            failed_checks: ["Expected status 401, got 200"],
+            repro_command: "yanluo verify . --driver http --ci",
+          },
+        ],
+      })
+    );
+
+    const first = JSON.parse(runCli(["sync-yanluo", "--cwd", dir, "--json"]));
+    assert.equal(first.detected, true);
+    assert.deepEqual(first.added, ["T-001", "T-002"]);
+
+    // Verify enriched base_url and blame priorities
+    const list = JSON.parse(runCli(["list", "--cwd", dir, "--json"]));
+    const t1 = list.tickets.find((t) => t.id === "T-001");
+    const t2 = list.tickets.find((t) => t.id === "T-002");
+    assert.equal(t1.fields.priority, "P0");
+    assert.match(t1.fields.verify, /--snapshot/);
+    assert.equal(t2.fields.priority, "P1");
+    assert.match(t2.fields.verify, /--base-url http:\/\/localhost:4000/);
+
+    // Second sync must be idempotent (no duplicate tickets)
+    const second = JSON.parse(runCli(["sync-yanluo", "--cwd", dir, "--json"]));
+    assert.equal(second.added.length, 0);
+    assert.deepEqual(second.updated, ["T-001", "T-002"]);
+
+    // Now simulate a passing Yanluo run and resolve tickets
+    fs.writeFileSync(
+      lastRunPath,
+      JSON.stringify({
+        project_name: "demo",
+        timestamp_ms: Date.now(),
+        passed: true,
+        total_checks: 5,
+        passed_checks: 5,
+        failed_checks: 0,
+        failures: [],
+      })
+    );
+    const resolved = JSON.parse(
+      runCli(["sync-yanluo", "--cwd", dir, "--resolve-passing", "--json"])
+    );
+    assert.deepEqual(resolved.resolved, ["T-001", "T-002"]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SessionStart hook stays silent on empty non-Yanluo workspace and injects summary when Tickets.md or Yanluo exists", () => {
+  const dir = mkTempDir("session-start");
+  try {
+    const emptyOut = runHook(HOOK_START, { workspacePaths: [dir], cwd: dir });
+    assert.deepEqual(emptyOut, {});
+
+    runCli([
+      "add",
+      "--cwd",
+      dir,
+      "--title",
+      "Add pagination test",
+      "--verify",
+      "`npm test`",
+    ]);
+    fs.writeFileSync(path.join(dir, "yanluo.config.json"), "{}\n");
+    fs.mkdirSync(path.join(dir, ".yanluo"), { recursive: true });
+    fs.writeFileSync(path.join(dir, ".yanluo", "codebase-map.md"), "# Map\n");
+
+    const activeOut = runHook(HOOK_START, { workspacePaths: [dir], cwd: dir });
+    assert.ok(Array.isArray(activeOut.injectSteps));
+    const msg = activeOut.injectSteps[0].systemMessage.systemMessage;
+    assert.match(msg, /1 OPEN/);
+    assert.match(msg, /Yanluo workspace detected/);
+    assert.match(msg, /\.yanluo\/codebase-map\.md/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Stop hook respects continuationActive, catches IN_PROGRESS, catches follow-up cues, and enforces optional Yanluo gate", () => {
+  const dir = mkTempDir("stop-hook");
+  const binDir = mkTempDir("mock-bin");
+  try {
+    initGitRepo(dir);
+
+    // 1. Clean repo, no tickets -> silent {}
+    const clean = runHook(HOOK_STOP, {
+      workspacePaths: [dir],
+      terminationReason: "NO_TOOL_CALL",
+      continuationActive: false,
+    });
+    assert.deepEqual(clean, {});
+
+    // 2. IN_PROGRESS ticket -> decision: continue
+    runCli([
+      "add",
+      "--cwd",
+      dir,
+      "--title",
+      "Finish refactor",
+      "--verify",
+      "`npm test`",
+      "--status",
+      "IN_PROGRESS",
+    ]);
+    const inProg = runHook(HOOK_STOP, {
+      workspacePaths: [dir],
+      terminationReason: "NO_TOOL_CALL",
+      continuationActive: false,
+    });
+    assert.equal(inProg.decision, "continue");
+    assert.match(inProg.reason, /T-001/);
+
+    // 3. continuationActive: true -> MUST allow stop (no infinite loop)
+    const noLoop = runHook(HOOK_STOP, {
+      workspacePaths: [dir],
+      terminationReason: "NO_TOOL_CALL",
+      continuationActive: true,
+    });
+    assert.deepEqual(noLoop, {});
+
+    // Mark T-001 DONE and push its mtime into the past (> 90s ago)
+    runCli(["update", "T-001", "--cwd", dir, "--status", "DONE"]);
+    const oldTime = new Date(Date.now() - 180_000);
+    fs.utimesSync(path.join(dir, "Tickets.md"), oldTime, oldTime);
+
+    // Modify code file + transcript with follow-up cue -> triggers reminder
+    fs.writeFileSync(path.join(dir, "index.js"), "export const x = 2;\n");
+    const transcript = path.join(dir, "transcript.jsonl");
+    fs.writeFileSync(
+      transcript,
+      `${JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        content: "Done for now. Offene Punkte: TODO add edge-case tests later.",
+      })}\n`
+    );
+    const followUp = runHook(HOOK_STOP, {
+      workspacePaths: [dir],
+      transcriptPath: transcript,
+      terminationReason: "NO_TOOL_CALL",
+      continuationActive: false,
+    });
+    assert.equal(followUp.decision, "continue");
+    assert.match(followUp.reason, /Tickets\.md was not updated/);
+
+    // 4. Optional Yanluo check gate with failing mock binary
+    fs.writeFileSync(path.join(dir, "yanluo.config.json"), "{}\n");
+    fs.writeFileSync(path.join(dir, "yanluo.snapshot.json"), "{}\n");
+    const failBin = createMockYanluoBin(binDir, "fail");
+    const gateFail = runHook(
+      HOOK_STOP,
+      {
+        workspacePaths: [dir],
+        terminationReason: "NO_TOOL_CALL",
+        continuationActive: false,
+      },
+      { YANLUO_BIN: failBin, TICKET_TRACKER_STOP_REMINDER: "off" }
+    );
+    assert.equal(gateFail.decision, "continue");
+    assert.match(gateFail.reason, /YANLUO008/);
+    assert.match(gateFail.reason, /--snapshot/);
+
+    // 5. Optional Yanluo check gate with passing mock binary -> silent {}
+    const passBin = createMockYanluoBin(binDir, "pass");
+    const gatePass = runHook(
+      HOOK_STOP,
+      {
+        workspacePaths: [dir],
+        terminationReason: "NO_TOOL_CALL",
+        continuationActive: false,
+      },
+      { YANLUO_BIN: passBin, TICKET_TRACKER_STOP_REMINDER: "off" }
+    );
+    assert.deepEqual(gatePass, {});
+
+    // 6. Missing yanluo binary degrades gracefully (fail-open, silent {})
+    const gateMissing = runHook(
+      HOOK_STOP,
+      {
+        workspacePaths: [dir],
+        terminationReason: "NO_TOOL_CALL",
+        continuationActive: false,
+      },
+      {
+        YANLUO_BIN: path.join(binDir, "nonexistent-yanluo-bin"),
+        TICKET_TRACKER_STOP_REMINDER: "off",
+      }
+    );
+    assert.deepEqual(gateMissing, {});
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});

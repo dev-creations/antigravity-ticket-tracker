@@ -1,0 +1,19 @@
+{
+  "ticket-tracker": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-session-start.mjs",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./scripts/hook-stop.mjs",
+        "timeout": 20
+      }
+    ]
+  }
+}

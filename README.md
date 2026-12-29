@@ -1,0 +1,113 @@
+# Antigravity Ticket Tracker (`ticket-tracker`)
+
+Cross-project **Google Antigravity** plugin that turns open tasks, bugs, deferred follow-ups, and blockers into a clean, verifiable **`Tickets.md`** in every repository — with automatic lifecycle hooks and **optional [Yanluo](https://github.com/dev-creations/yanluo.io) verification integration**.
+
+## What It Bundles
+
+| Component | Path | Purpose |
+|---|---|---|
+| **Always-on Rule** | `rules/AGENTS.md` | Enforces the 4-field `Tickets.md` format (`outcome`, `constraints`, `verify`, `budget`), automatic capture of open items, and honest `PARKED` / `NEEDS_DECISION` handling. |
+| **Skills** | `skills/tickets-add/` | `/tickets-add` — Capture rough notes or follow-ups into deduplicated tickets (vague items without `verify` become `NEEDS_DECISION`). |
+| | `skills/tickets-list/` | `/tickets-list` — Prioritized overview (`NEEDS_DECISION` → `PARKED` → `IN_PROGRESS` → `OPEN` → Yanluo status). |
+| | `skills/tickets-work/` | `/tickets-work` — Pick an open ticket, mark `IN_PROGRESS`, verify deterministically, and finalize as `DONE` or `PARKED`. |
+| | `skills/tickets-sync-yanluo/` | `/tickets-sync-yanluo` — Sync Yanluo failures (and optional coverage gaps) into deduplicated tickets sorted by blame layer. |
+| **Lifecycle Hooks** | `hooks.json` | **`SessionStart`** injects a compact `Tickets.md` + optional Yanluo summary on session open. **`Stop`** (max once per turn, low-noise) enforces `IN_PROGRESS` cleanup, persists mentioned follow-ups, and optionally runs `yanluo check . [--snapshot]`. |
+| **Zero-Dep CLI** | `scripts/tickets.mjs` | Cross-platform Node.js (18+) helper used by skills and hooks (`status`, `list`, `next`, `add`, `update`, `sync-yanluo`). |
+
+---
+
+## Installation
+
+Install globally across all your projects on any Antigravity instance (App, CLI, IDE):
+
+```bash
+# Install directly from GitHub
+agy plugin install https://github.com/dev-creations/antigravity-ticket-tracker
+
+# Verify installation
+agy plugin list
+```
+
+For local development or private clones:
+
+```bash
+git clone git@github.com:dev-creations/antigravity-ticket-tracker.git
+cd antigravity-ticket-tracker
+agy plugin validate --strict .
+agy plugin install .
+```
+
+**Requirements:** Node.js 18+ on `PATH`. No `npm install` required (zero external dependencies).
+
+---
+
+## `Tickets.md` Format
+
+Each project keeps its own `Tickets.md` at the repository root:
+
+```markdown
+# Tickets
+
+> Managed by Antigravity `ticket-tracker`. Keep tickets small, verifiable, and bounded.
+> Status values: `OPEN` | `IN_PROGRESS` | `PARKED` | `NEEDS_DECISION` | `DONE`
+
+## T-001 · Migrate billing module to strict TypeScript
+- **status:** OPEN
+- **priority:** P1
+- **source:** manual
+- **outcome:** Every file in `src/billing/` compiles with `"strict": true`
+- **constraints:** No `any`, no `@ts-ignore`; do not edit `migrations/`
+- **verify:** `npm run typecheck && npm test -- billing`
+- **budget:** 60 min · diff <= 1000 lines
+- **notes:** —
+```
+
+---
+
+## Optional Yanluo Integration
+
+The Yanluo integration activates **automatically and only** in repositories that contain `yanluo.config.json`, `yanluo.snapshot.json`, `.yanluo/logs/last-run.json`, or `.yanluo/codebase-map.md`. Non-Yanluo projects see zero overhead or noise.
+
+When Yanluo is detected:
+
+1. **`SessionStart` Hook** reports the latest Yanluo run status, primary blame layer, unsynced failure count, and points to `.yanluo/codebase-map.md` (if present).
+2. **`Stop` Hook Gate** runs `yanluo check .` (plus `--snapshot` when `yanluo.snapshot.json` exists) whenever code/contract files changed and `yanluo` is installed on `PATH`. If a `SPEC_DEFECT`, `SNAPSHOT_DRIFT`, or `UI_STATIC_DEFECT` occurs, it prevents stopping until fixed or explicitly parked.
+3. **`/tickets-sync-yanluo`** imports `.yanluo/logs/last-run.json` failures into `Tickets.md` with deduplicated `source: yanluo:<engine>:<scenario_id>` keys, blame-based priority (`P0` for `SPEC_DEFECT`/`SNAPSHOT_DRIFT`, `P1` for UI/HTTP defects, `P2` for browser defects), and runnable `verify` commands (respecting custom `storage.logs_dir` and `base_url` in `yanluo.config.json`).
+
+---
+
+## Optional Per-Project Configuration
+
+Create an optional `.ticket-tracker.json` in any repository root to customize behavior:
+
+```json
+{
+  "file": "Tickets.md",
+  "sessionStartContext": true,
+  "stopReminder": true,
+  "yanluo": {
+    "enabled": "auto",
+    "stopCheckGate": true,
+    "snapshotGate": "auto",
+    "bin": "yanluo"
+  }
+}
+```
+
+Environment variable overrides are also supported: `TICKET_TRACKER_FILE`, `TICKET_TRACKER_SESSION_START=off`, `TICKET_TRACKER_STOP_REMINDER=off`, `TICKET_TRACKER_YANLUO=off`, `TICKET_TRACKER_YANLUO_GATE=off`, `YANLUO_BIN`.
+
+---
+
+## Testing & Validation
+
+```bash
+# Run automated unit tests (Node built-in test runner)
+node --test test/*.test.mjs
+
+# Validate Antigravity plugin manifest, skills, rules, and hooks
+agy plugin validate --strict .
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).
