@@ -7,6 +7,7 @@ const DEFAULT_CONFIG = {
   file: "Tickets.md",
   sessionStartContext: true,
   stopReminder: true,
+  requireCompleteProof: true,
   yanluo: {
     enabled: "auto",
     stopCheckGate: true,
@@ -149,6 +150,10 @@ export function loadConfig(workspaceRoot) {
     stopReminder: parseBoolEnv(
       "TICKET_TRACKER_STOP_REMINDER",
       fileConfig.stopReminder ?? DEFAULT_CONFIG.stopReminder
+    ),
+    requireCompleteProof: parseBoolEnv(
+      "TICKET_TRACKER_REQUIRE_PROOF",
+      fileConfig.requireCompleteProof ?? DEFAULT_CONFIG.requireCompleteProof
     ),
     yanluo: {
       enabled:

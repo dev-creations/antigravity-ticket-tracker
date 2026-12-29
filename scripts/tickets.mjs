@@ -26,6 +26,15 @@ import {
   runYanluoCheckRaw,
   runYanluoMapJson,
 } from "./lib/yanluo.mjs";
+import {
+  extractForbiddenPaths,
+  formatProofStamp,
+  inspectGitDiff,
+  matchForbiddenPaths,
+  parseDiffBudget,
+  runVerifyCommand,
+  stripSurroundingBackticks,
+} from "./lib/verify.mjs";
 
 function parseArgs(argv) {
   const positional = [];
@@ -280,6 +289,9 @@ function cmdAdd(workspaceRoot, flags) {
   if (typeof flags.ref === "string" && flags.ref.trim()) {
     ticket.fields.ref = flags.ref.trim();
   }
+  if (typeof flags.forbid_paths === "string" && flags.forbid_paths.trim()) {
+    ticket.fields.forbid_paths = flags.forbid_paths.trim();
+  }
 
   doc.tickets.push(ticket);
   saveTicketsFile(filePath, doc);
@@ -316,12 +328,45 @@ function cmdUpdate(workspaceRoot, args, flags) {
     ticket.title = flags.title.trim();
   }
   if (typeof flags.status === "string") {
-    ticket.fields.status = normalizeStatus(flags.status, ticket.fields.status);
+    const nextStatus = normalizeStatus(flags.status, ticket.fields.status);
+    if (
+      nextStatus === "DONE" &&
+      ticket.fields.status !== "DONE" &&
+      hasConcreteVerify(ticket) &&
+      !flags["force-done"]
+    ) {
+      const msg =
+        `Refusing to mark ${ticket.id} DONE without running its deterministic verify gate. ` +
+        `Run \`tickets.mjs complete ${ticket.id} --cwd "${workspaceRoot}"\` instead ` +
+        `(or pass --force-done with --notes only when verified manually).`;
+      if (flags.json) {
+        printJson({ ok: false, error: msg, ticketId: ticket.id });
+      } else {
+        console.error(`Error: ${msg}`);
+      }
+      process.exit(1);
+    }
+    ticket.fields.status = nextStatus;
+    if (nextStatus === "DONE" && flags["force-done"]) {
+      ticket.fields.proof = formatProofStamp({
+        source: "manual:force-done",
+        exitCode: 0,
+      });
+    }
   }
   if (typeof flags.priority === "string") {
     ticket.fields.priority = normalizePriority(flags.priority, ticket.fields.priority);
   }
-  for (const key of ["outcome", "constraints", "verify", "budget", "notes", "ref", "source"]) {
+  for (const key of [
+    "outcome",
+    "constraints",
+    "forbid_paths",
+    "verify",
+    "budget",
+    "notes",
+    "ref",
+    "source",
+  ]) {
     if (typeof flags[key] === "string") {
       ticket.fields[key] = flags[key].trim();
     }
@@ -332,6 +377,202 @@ function cmdUpdate(workspaceRoot, args, flags) {
     printJson({ action: "updated", ticket, ticketsFile: filePath });
   } else {
     console.log(`Updated ${ticket.id} [${ticket.fields.status}] · ${ticket.title}`);
+  }
+}
+
+function cmdComplete(workspaceRoot, args, flags) {
+  const id = (args[0] || "").trim().toUpperCase();
+  if (!id) {
+    console.error("Error: ticket ID (e.g. T-001) is required.");
+    process.exit(1);
+  }
+
+  const config = loadConfig(workspaceRoot);
+  const filePath = getTicketsFilePath(workspaceRoot, config);
+  const ticketsFileName = path.basename(filePath);
+  const { exists, doc } = loadTicketsFile(filePath);
+  if (!exists) {
+    console.error(`Error: ${filePath} does not exist.`);
+    process.exit(1);
+  }
+
+  const ticket = doc.tickets.find((t) => t.id.toUpperCase() === id);
+  if (!ticket) {
+    console.error(`Error: ticket ${id} not found.`);
+    process.exit(1);
+  }
+
+  const failGate = (gate, reason, extra = {}) => {
+    const payload = {
+      ok: false,
+      ticketId: ticket.id,
+      gate,
+      reason,
+      ...extra,
+    };
+    if (flags.json) {
+      printJson(payload);
+    } else {
+      console.error(`Gate failed [${gate}] for ${ticket.id}: ${reason}`);
+      if (extra.outputTail) {
+        console.error(`\n--- verify output ---\n${extra.outputTail}`);
+      }
+    }
+    process.exit(1);
+  };
+
+  if (!hasConcreteVerify(ticket)) {
+    failGate(
+      "missing_verify",
+      "Ticket has no deterministic verify command. Add a concrete `verify` command or set status to NEEDS_DECISION."
+    );
+  }
+
+  const diff = inspectGitDiff(workspaceRoot, ticketsFileName);
+
+  // Gate 1: Forbidden paths check (constraints / forbid_paths)
+  const forbidden = extractForbiddenPaths(ticket);
+  if (diff.isGitRepo && forbidden.length > 0 && !flags["skip-constraints"]) {
+    const violations = matchForbiddenPaths(diff.touchedFiles, forbidden);
+    if (violations.length > 0) {
+      failGate(
+        "forbidden_paths",
+        `Modified forbidden path(s): ${violations
+          .map((v) => `${v.file} (matches ${v.pattern})`)
+          .join(", ")}`,
+        { violations }
+      );
+    }
+  }
+
+  // Gate 2: Diff line budget check
+  const diffCap = parseDiffBudget(ticket.fields.budget);
+  if (
+    diff.isGitRepo &&
+    diffCap !== null &&
+    !flags["skip-diff-budget"] &&
+    diff.totalChangedLines > diffCap
+  ) {
+    failGate(
+      "diff_budget",
+      `Diff size ${diff.totalChangedLines} lines (+${diff.addedLines}/-${diff.deletedLines}) exceeds ticket budget (${diffCap} lines). Split the ticket or narrow the diff.`,
+      { diff, diffCap }
+    );
+  }
+
+  // Gate 3: Test-weakening / suppression check
+  if (
+    diff.isGitRepo &&
+    !flags["allow-test-changes"] &&
+    diff.testWeakeningSignals.length > 0
+  ) {
+    failGate(
+      "test_integrity",
+      `Potential test weakening detected: ${diff.testWeakeningSignals.join(
+        "; "
+      )}. Fix without weakening tests (or pass --allow-test-changes with --notes explaining why).`,
+      { signals: diff.testWeakeningSignals }
+    );
+  }
+
+  // Gate 4: Execute the ticket's deterministic verify command
+  const timeoutSec = flags.timeout ? Number.parseInt(String(flags.timeout), 10) : 300;
+  const timeoutMs =
+    Number.isFinite(timeoutSec) && timeoutSec > 0 ? timeoutSec * 1000 : 300_000;
+  const verifyCmd = stripSurroundingBackticks(ticket.fields.verify);
+  const verifyRes = runVerifyCommand(verifyCmd, workspaceRoot, timeoutMs);
+  if (!verifyRes.passed) {
+    failGate(
+      "verify_command",
+      `Command \`${verifyRes.command}\` exited with code ${verifyRes.exitCode}${
+        verifyRes.timedOut ? " (timed out)" : ""
+      }`,
+      {
+        exitCode: verifyRes.exitCode,
+        durationMs: verifyRes.durationMs,
+        outputTail: verifyRes.outputTail,
+      }
+    );
+  }
+
+  // Gate 5: Optional Yanluo static/snapshot check (if not already run inside verify)
+  const yanluo = detectYanluo(workspaceRoot, config);
+  let yanluoChecked = false;
+  if (
+    yanluo.detected &&
+    yanluo.binaryAvailable &&
+    !flags["skip-yanluo"] &&
+    !/\byanluo\s+check\b/i.test(verifyCmd)
+  ) {
+    const checkRes = runYanluoCheckRaw(workspaceRoot, yanluo, config);
+    if (checkRes.ran) {
+      if (!checkRes.passed) {
+        failGate(
+          "yanluo_check",
+          `Yanluo gate failed (\`${checkRes.command}\`): ${checkRes.summary}`,
+          { primaryBlame: checkRes.primaryBlame }
+        );
+      }
+      yanluoChecked = true;
+    }
+  } else if (yanluo.detected && /\byanluo\s+check\b/i.test(verifyCmd)) {
+    yanluoChecked = true;
+  }
+
+  const reviewVerdict =
+    typeof flags["review-verdict"] === "string"
+      ? flags["review-verdict"].trim().toUpperCase()
+      : null;
+
+  const proof = formatProofStamp({
+    source: "tickets.mjs:complete",
+    exitCode: 0,
+    durationMs: verifyRes.durationMs,
+    diff,
+    yanluoChecked,
+    reviewVerdict,
+  });
+
+  ticket.fields.status = "DONE";
+  ticket.fields.proof = proof;
+  if (typeof flags.ref === "string" && flags.ref.trim()) {
+    ticket.fields.ref = flags.ref.trim();
+  }
+  if (typeof flags.forbid_paths === "string" && flags.forbid_paths.trim()) {
+    ticket.fields.forbid_paths = flags.forbid_paths.trim();
+  }
+  if (typeof flags.notes === "string" && flags.notes.trim()) {
+    ticket.fields.notes = flags.notes.trim();
+  }
+
+  saveTicketsFile(filePath, doc);
+
+  const payload = {
+    ok: true,
+    action: "completed",
+    ticket,
+    ticketsFile: filePath,
+    proof,
+    verify: {
+      command: verifyRes.command,
+      exitCode: 0,
+      durationMs: verifyRes.durationMs,
+    },
+    diff: diff.isGitRepo
+      ? {
+          addedLines: diff.addedLines,
+          deletedLines: diff.deletedLines,
+          totalChangedLines: diff.totalChangedLines,
+        }
+      : null,
+    yanluoChecked,
+  };
+
+  if (flags.json) {
+    printJson(payload);
+  } else {
+    console.log(`Completed ${ticket.id} [DONE] · ${ticket.title}`);
+    console.log(`  proof: ${proof}`);
   }
 }
 
@@ -548,6 +789,11 @@ function cmdSyncYanluo(workspaceRoot, flags) {
       (verifiedByLiveCheck || (verifiedByLastRun && lastRun.passed))
     ) {
       t.fields.status = "DONE";
+      t.fields.proof = formatProofStamp({
+        source: "tickets.mjs:sync-yanluo",
+        exitCode: 0,
+        yanluoChecked: true,
+      });
       t.fields.notes = `Resolved in Yanluo run (${new Date(
         (lastRun && lastRun.timestamp_ms) || Date.now()
       ).toISOString()})`;
@@ -599,8 +845,11 @@ Commands:
       [--budget <text>] [--priority P0..P3] [--status <status>] [--source <src>]
       [--notes <text>] [--ref <text>] [--cwd <dir>] [--json]
   update <T-NNN> [--status <status>] [--priority P0..P3] [--notes <text>]
-      [--verify <cmd>] [--outcome <text>] [--constraints <text>] [--ref <text>]
-      [--cwd <dir>] [--json]
+      [--verify <cmd>] [--outcome <text>] [--constraints <text>] [--forbid_paths <paths>]
+      [--ref <text>] [--force-done] [--cwd <dir>] [--json]
+  complete <T-NNN> [--notes <text>] [--ref <text>] [--review-verdict PASS]
+      [--timeout <sec>] [--skip-diff-budget] [--allow-test-changes]
+      [--skip-constraints] [--skip-yanluo] [--cwd <dir>] [--json]
   sync-yanluo [--cwd <dir>] [--include-gaps] [--resolve-passing] [--dry-run] [--json]
 `);
 }
@@ -623,6 +872,9 @@ switch (command) {
     break;
   case "update":
     cmdUpdate(workspaceRoot, args, flags);
+    break;
+  case "complete":
+    cmdComplete(workspaceRoot, args, flags);
     break;
   case "sync-yanluo":
     cmdSyncYanluo(workspaceRoot, flags);

@@ -16,9 +16,11 @@ const STANDARD_FIELD_ORDER = [
   "source",
   "outcome",
   "constraints",
+  "forbid_paths",
   "verify",
   "budget",
   "ref",
+  "proof",
   "notes",
 ];
 

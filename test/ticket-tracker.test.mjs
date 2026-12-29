@@ -13,6 +13,12 @@ import {
   sortTicketsForTriage,
 } from "../scripts/lib/parser.mjs";
 
+import {
+  extractForbiddenPaths,
+  matchForbiddenPaths,
+  parseDiffBudget,
+} from "../scripts/lib/verify.mjs";
+
 const PLUGIN_ROOT = path.resolve(import.meta.dirname, "..");
 const CLI = path.join(PLUGIN_ROOT, "scripts", "tickets.mjs");
 const HOOK_START = path.join(PLUGIN_ROOT, "scripts", "hook-session-start.mjs");
@@ -28,6 +34,25 @@ function runCli(args, env = {}) {
     encoding: "utf8",
     env: { ...process.env, ...env },
   });
+}
+
+function runCliExpectFail(args, env = {}) {
+  try {
+    execFileSync(process.execPath, [CLI, ...args], {
+      cwd: PLUGIN_ROOT,
+      encoding: "utf8",
+      env: { ...process.env, ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    assert.fail(`Expected CLI to fail for args: ${args.join(" ")}`);
+  } catch (err) {
+    assert.notEqual(err.status, 0);
+    return {
+      status: err.status,
+      stdout: String(err.stdout || ""),
+      stderr: String(err.stderr || ""),
+    };
+  }
 }
 
 function runHook(hookScript, stdinObj, env = {}) {
@@ -171,7 +196,21 @@ test("CLI add/list/next/update lifecycle and auto NEEDS_DECISION without verify"
     const nextRes = JSON.parse(runCli(["next", "--cwd", dir, "--json"]));
     assert.equal(nextRes.ticket.id, "T-002");
 
-    // `update` transitions to DONE
+    // `update` refuses DONE without --force-done when verify exists
+    const refused = runCliExpectFail([
+      "update",
+      "T-002",
+      "--cwd",
+      dir,
+      "--status",
+      "DONE",
+      "--json",
+    ]);
+    const refusedJson = JSON.parse(refused.stdout);
+    assert.equal(refusedJson.ok, false);
+    assert.match(refusedJson.error, /tickets\.mjs complete T-002/);
+
+    // `update --force-done` succeeds and stamps manual proof
     const upd = JSON.parse(
       runCli([
         "update",
@@ -180,12 +219,14 @@ test("CLI add/list/next/update lifecycle and auto NEEDS_DECISION without verify"
         dir,
         "--status",
         "DONE",
+        "--force-done",
         "--notes",
-        "Verified exit 0",
+        "Verified manually",
         "--json",
       ])
     );
     assert.equal(upd.ticket.fields.status, "DONE");
+    assert.match(upd.ticket.fields.proof, /verified_by=manual:force-done/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -357,8 +398,8 @@ test("Stop hook respects continuationActive, catches IN_PROGRESS, catches follow
     });
     assert.deepEqual(noLoop, {});
 
-    // Mark T-001 DONE and push its mtime into the past (> 90s ago)
-    runCli(["update", "T-001", "--cwd", dir, "--status", "DONE"]);
+    // Mark T-001 DONE with --force-done and push its mtime into the past (> 90s ago)
+    runCli(["update", "T-001", "--cwd", dir, "--status", "DONE", "--force-done"]);
     const oldTime = new Date(Date.now() - 180_000);
     fs.utimesSync(path.join(dir, "Tickets.md"), oldTime, oldTime);
 
@@ -525,5 +566,217 @@ test("Yanluo 1.3+ map --json --with-status gap sync and injected AGENTS.md map d
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
     fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test("verify helpers parse budgets and forbidden paths accurately without prose false positives", () => {
+  assert.equal(parseDiffBudget("45 min · diff <= 500 lines"), 500);
+  assert.equal(parseDiffBudget("90 min · diff ≤ 1,500 lines"), 1500);
+  assert.equal(parseDiffBudget("30 min"), null);
+
+  const ticket = {
+    fields: {
+      constraints:
+        "No `any`, no `@ts-ignore`; do not touch migrations/ or src/api/; never edit .env",
+      forbid_paths: "infra/",
+    },
+  };
+  const forbidden = extractForbiddenPaths(ticket);
+  assert.ok(forbidden.includes("migrations/"));
+  assert.ok(forbidden.includes("src/api/"));
+  assert.ok(forbidden.includes(".env"));
+  assert.ok(forbidden.includes("infra/"));
+  assert.ok(!forbidden.includes("any"));
+  assert.ok(!forbidden.includes("@ts-ignore"));
+
+  const violations = matchForbiddenPaths(
+    ["src/billing/tax.ts", "migrations/002_init.sql", "infra/main.tf"],
+    forbidden
+  );
+  assert.equal(violations.length, 2);
+});
+
+test("tickets.mjs complete enforces forbidden_paths, diff_budget, test_integrity, verify_command, and yanluo_check", () => {
+  const dir = mkTempDir("complete-gates");
+  const binDir = mkTempDir("complete-bin");
+  try {
+    initGitRepo(dir);
+    fs.mkdirSync(path.join(dir, "migrations"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "migrations", "001.sql"), "SELECT 1;\n");
+    fs.writeFileSync(
+      path.join(dir, "app.test.js"),
+      "assert.equal(1, 1);\nassert.equal(2, 2);\nassert.equal(3, 3);\n"
+    );
+    execFileSync("git", ["add", "."], { cwd: dir });
+    execFileSync("git", ["commit", "-q", "-m", "add test and migration"], {
+      cwd: dir,
+    });
+
+    // Add ticket with strict budget, forbidden path, and real passing verify command
+    runCli([
+      "add",
+      "--cwd",
+      dir,
+      "--title",
+      "Update index logic",
+      "--constraints",
+      "Do not touch migrations/ or .env",
+      "--budget",
+      "30 min · diff <= 10 lines",
+      "--verify",
+      `\`"${process.execPath}" -e "console.log('verify-ok')"\``,
+    ]);
+
+    // 1. Forbidden path violation blocks complete
+    fs.writeFileSync(path.join(dir, "migrations", "001.sql"), "SELECT 2;\n");
+    const forbidFail = JSON.parse(
+      runCliExpectFail(["complete", "T-001", "--cwd", dir, "--json"]).stdout
+    );
+    assert.equal(forbidFail.gate, "forbidden_paths");
+    fs.writeFileSync(path.join(dir, "migrations", "001.sql"), "SELECT 1;\n");
+
+    // 2. Diff budget violation blocks complete
+    fs.writeFileSync(
+      path.join(dir, "index.js"),
+      Array.from({ length: 15 }, (_, i) => `export const v${i} = ${i};`).join("\n") + "\n"
+    );
+    const budgetFail = JSON.parse(
+      runCliExpectFail(["complete", "T-001", "--cwd", dir, "--json"]).stdout
+    );
+    assert.equal(budgetFail.gate, "diff_budget");
+    fs.writeFileSync(path.join(dir, "index.js"), "export const x = 2;\n");
+
+    // 3. Test weakening (.skip / @ts-ignore / deleting assertions) blocks complete
+    fs.writeFileSync(
+      path.join(dir, "app.test.js"),
+      "// @ts-ignore\ntest.skip('broken', () => {});\n"
+    );
+    const testFail = JSON.parse(
+      runCliExpectFail(["complete", "T-001", "--cwd", dir, "--json"]).stdout
+    );
+    assert.equal(testFail.gate, "test_integrity");
+    assert.ok(testFail.signals.length >= 2);
+    // Restore clean test file
+    fs.writeFileSync(
+      path.join(dir, "app.test.js"),
+      "assert.equal(1, 1);\nassert.equal(2, 2);\nassert.equal(3, 3);\n"
+    );
+
+    // 4. Failing verify command blocks complete
+    runCli([
+      "add",
+      "--cwd",
+      dir,
+      "--title",
+      "Failing verify check",
+      "--verify",
+      `\`"${process.execPath}" -e "console.error('boom'); process.exit(1)"\``,
+    ]);
+    const verifyFail = JSON.parse(
+      runCliExpectFail(["complete", "T-002", "--cwd", dir, "--json"]).stdout
+    );
+    assert.equal(verifyFail.gate, "verify_command");
+    assert.equal(verifyFail.exitCode, 1);
+
+    // 5. Optional Yanluo check gate inside complete
+    fs.writeFileSync(path.join(dir, "yanluo.config.json"), "{}\n");
+    const failBin = createMockYanluoBin(binDir, "fail");
+    const yanluoFail = JSON.parse(
+      runCliExpectFail(["complete", "T-001", "--cwd", dir, "--json"], {
+        YANLUO_BIN: failBin,
+      }).stdout
+    );
+    assert.equal(yanluoFail.gate, "yanluo_check");
+
+    // 6. All gates pass -> marks DONE with machine proof stamp
+    const passBin = createMockYanluoBin(binDir, "pass");
+    const completed = JSON.parse(
+      runCli(
+        [
+          "complete",
+          "T-001",
+          "--cwd",
+          dir,
+          "--review-verdict",
+          "PASS",
+          "--notes",
+          "Updated x to 2",
+          "--json",
+        ],
+        { YANLUO_BIN: passBin }
+      )
+    );
+    assert.equal(completed.ok, true);
+    assert.equal(completed.ticket.fields.status, "DONE");
+    assert.match(completed.proof, /verified_by=tickets\.mjs:complete/);
+    assert.match(completed.proof, /exit=0/);
+    assert.match(completed.proof, /yanluo=ok/);
+    assert.match(completed.proof, /review=PASS/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+test("Stop hook catches newly unverified manual DONE edits without flagging committed historical DONE tickets", () => {
+  const dir = mkTempDir("stop-proof");
+  try {
+    initGitRepo(dir);
+
+    // Commit a historical DONE ticket with NO proof field (pre-v0.2.0 repo)
+    fs.writeFileSync(
+      path.join(dir, "Tickets.md"),
+      [
+        "# Tickets",
+        "",
+        "## T-001 · Legacy completed ticket",
+        "- **status:** DONE",
+        "- **priority:** P2",
+        "- **verify:** `npm test`",
+        "",
+        "## T-002 · Active ticket",
+        "- **status:** OPEN",
+        "- **priority:** P1",
+        `- **verify:** \`"${process.execPath}" -e "process.exit(0)"\``,
+        "",
+      ].join("\n")
+    );
+    execFileSync("git", ["add", "Tickets.md"], { cwd: dir });
+    execFileSync("git", ["commit", "-q", "-m", "commit legacy tickets"], { cwd: dir });
+
+    // Historical DONE ticket must NOT trigger Stop hook
+    const historicalClean = runHook(HOOK_STOP, {
+      workspacePaths: [dir],
+      terminationReason: "NO_TOOL_CALL",
+      continuationActive: false,
+    });
+    assert.deepEqual(historicalClean, {});
+
+    // Manually flip T-002 to DONE without proof -> Stop hook catches it
+    const raw = fs.readFileSync(path.join(dir, "Tickets.md"), "utf8");
+    fs.writeFileSync(
+      path.join(dir, "Tickets.md"),
+      raw.replace("- **status:** OPEN", "- **status:** DONE")
+    );
+    const caught = runHook(HOOK_STOP, {
+      workspacePaths: [dir],
+      terminationReason: "NO_TOOL_CALL",
+      continuationActive: false,
+    });
+    assert.equal(caught.decision, "continue");
+    assert.match(caught.reason, /T-002/);
+    assert.match(caught.reason, /tickets\.mjs complete/);
+
+    // Now properly complete T-002 via tickets.mjs complete -> Stop hook passes silently
+    fs.writeFileSync(path.join(dir, "Tickets.md"), raw);
+    runCli(["complete", "T-002", "--cwd", dir, "--json"]);
+    const afterComplete = runHook(HOOK_STOP, {
+      workspacePaths: [dir],
+      terminationReason: "NO_TOOL_CALL",
+      continuationActive: false,
+    });
+    assert.deepEqual(afterComplete, {});
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

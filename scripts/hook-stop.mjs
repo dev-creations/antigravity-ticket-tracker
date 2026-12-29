@@ -9,13 +9,21 @@ import {
   readStdinJson,
   resolveWorkspaceRoot,
 } from "./lib/workspace.mjs";
-import { loadTicketsFile } from "./lib/parser.mjs";
+import {
+  hasConcreteVerify,
+  loadTicketsFile,
+  parseTicketsMarkdown,
+} from "./lib/parser.mjs";
 import {
   detectYanluo,
   findUnsyncedFailures,
   readLastRun,
   runYanluoCheckGate,
 } from "./lib/yanluo.mjs";
+import {
+  hasVerificationProof,
+  readTicketsAtGitHead,
+} from "./lib/verify.mjs";
 
 function wasRecentlyModified(filePath, windowMs = 90_000) {
   try {
@@ -25,6 +33,27 @@ function wasRecentlyModified(filePath, windowMs = 90_000) {
   } catch {
     return false;
   }
+}
+
+function findUnverifiedNewlyDoneTickets(workspaceRoot, ticketsRelPath, currentDoc) {
+  const headContent = readTicketsAtGitHead(workspaceRoot, ticketsRelPath);
+  const alreadyDoneInHead = new Set();
+
+  if (headContent !== null) {
+    const headDoc = parseTicketsMarkdown(headContent);
+    for (const t of headDoc.tickets) {
+      if (t.fields.status === "DONE") {
+        alreadyDoneInHead.add(t.id.toUpperCase());
+      }
+    }
+  }
+
+  return currentDoc.tickets.filter((t) => {
+    if (t.fields.status !== "DONE") return false;
+    if (alreadyDoneInHead.has(t.id.toUpperCase())) return false;
+    if (!hasConcreteVerify(t)) return false;
+    return !hasVerificationProof(t);
+  });
 }
 
 function main() {
@@ -54,6 +83,7 @@ function main() {
   const config = loadConfig(workspaceRoot);
   const ticketsPath = getTicketsFilePath(workspaceRoot, config);
   const ticketsFileName = path.basename(ticketsPath);
+  const ticketsRelPath = path.relative(workspaceRoot, ticketsPath);
   const { exists, doc } = loadTicketsFile(ticketsPath);
   const git = getGitStatus(workspaceRoot, ticketsFileName);
   const yanluo = detectYanluo(workspaceRoot, config);
@@ -87,7 +117,23 @@ function main() {
     }
   }
 
-  // 3. Ticket hygiene checks (low-noise).
+  // 3. Catch tickets manually marked DONE without deterministic verification proof.
+  if (exists && config.requireCompleteProof) {
+    const unverifiedDone = findUnverifiedNewlyDoneTickets(
+      workspaceRoot,
+      ticketsRelPath,
+      doc
+    );
+    if (unverifiedDone.length > 0) {
+      const ids = unverifiedDone.map((t) => t.id).join(", ");
+      reasons.push(
+        `Ticket(s) ${ids} were marked DONE in ${ticketsFileName} without running deterministic verification. ` +
+          `Run \`tickets.mjs complete <ID>\` so the verify command, diff budget, forbidden paths, and test-integrity checks execute in code.`
+      );
+    }
+  }
+
+  // 4. Ticket hygiene checks (low-noise).
   if (config.stopReminder) {
     const inProgress = exists
       ? doc.tickets.filter((t) => t.fields.status === "IN_PROGRESS")
@@ -97,7 +143,7 @@ function main() {
       const ids = inProgress.map((t) => t.id).join(", ");
       reasons.push(
         `Ticket(s) ${ids} are still marked IN_PROGRESS in ${ticketsFileName}. ` +
-          `Update them to DONE (with verify proof) or PARKED (with blocker & decision needed) before stopping.`
+          `Close them via \`tickets.mjs complete <ID>\` (or mark PARKED with blocker & decision needed) before stopping.`
       );
     } else if (
       git.changedFiles.length > 0 &&

@@ -9,10 +9,10 @@ Cross-project **Google Antigravity** plugin that turns open tasks, bugs, deferre
 | **Always-on Rule** | `rules/AGENTS.md` | Enforces the 4-field `Tickets.md` format (`outcome`, `constraints`, `verify`, `budget`), automatic capture of open items, and honest `PARKED` / `NEEDS_DECISION` handling. |
 | **Skills** | `skills/tickets-add/` | `/tickets-add` — Capture rough notes or follow-ups into deduplicated tickets (vague items without `verify` become `NEEDS_DECISION`). |
 | | `skills/tickets-list/` | `/tickets-list` — Prioritized overview (`NEEDS_DECISION` → `PARKED` → `IN_PROGRESS` → `OPEN` → Yanluo status). |
-| | `skills/tickets-work/` | `/tickets-work` — Pick an open ticket, mark `IN_PROGRESS`, verify deterministically, and finalize as `DONE` or `PARKED`. |
+| | `skills/tickets-work/` | `/tickets-work` — Pick an open ticket, mark `IN_PROGRESS`, run an optional fresh reviewer on `P0`/`P1` diffs, and close deterministically via `tickets.mjs complete`. |
 | | `skills/tickets-sync-yanluo/` | `/tickets-sync-yanluo` — Sync Yanluo failures (and optional coverage gaps) into deduplicated tickets sorted by blame layer. |
-| **Lifecycle Hooks** | `hooks.json` | **`SessionStart`** injects a compact `Tickets.md` + optional Yanluo summary on session open. **`Stop`** (max once per turn, low-noise) enforces `IN_PROGRESS` cleanup, persists mentioned follow-ups, and optionally runs `yanluo check . [--snapshot]`. |
-| **Zero-Dep CLI** | `scripts/tickets.mjs` | Cross-platform Node.js (18+) helper used by skills and hooks (`status`, `list`, `next`, `add`, `update`, `sync-yanluo`). |
+| **Lifecycle Hooks** | `hooks.json` | **`SessionStart`** injects a compact `Tickets.md` + optional Yanluo summary on session open. **`Stop`** (max once per turn, low-noise) catches unverified manual `DONE` edits, enforces `IN_PROGRESS` cleanup, persists mentioned follow-ups, and optionally runs `yanluo check . [--snapshot]`. |
+| **Zero-Dep CLI** | `scripts/tickets.mjs` | Cross-platform Node.js (18+) helper used by skills and hooks (`status`, `list`, `next`, `add`, `update`, `complete`, `sync-yanluo`). |
 
 ---
 
@@ -64,6 +64,26 @@ Each project keeps its own `Tickets.md` at the repository root:
 
 ---
 
+## Deterministic Verification Gates (`tickets.mjs complete`)
+
+Every gate an agent can talk its way past is not a real gate. Tickets with a `verify` command are therefore closed through `tickets.mjs complete <ID>` — **not** by hand-editing `status: DONE`:
+
+```bash
+node scripts/tickets.mjs complete T-001 --cwd /path/to/repo --review-verdict PASS --notes "Summary"
+```
+
+`complete` deterministically checks five gates in code before writing `status: DONE` and a machine-generated `proof` stamp:
+
+1. **Forbidden paths (`constraints` / `forbid_paths`):** Fails if git-modified files touch paths restricted by the ticket (e.g. `do not touch migrations/ or src/api/`).
+2. **Diff budget (`budget`):** Measures `git diff --numstat HEAD` + untracked files (excluding `Tickets.md` and `.yanluo/`) against `diff <= N lines`.
+3. **Test integrity:** Flags newly added `.skip`, `.only`, `xit`, `@ts-ignore`, `@ts-nocheck`, `eslint-disable`, `#[ignore]`, `@pytest.mark.skip`, `t.Skip()`, or net assertion deletions in test files (overrideable only via explicit `--allow-test-changes`).
+4. **Real `verify` execution:** Runs the ticket's `verify` command in the workspace and requires exit code `0`.
+5. **Optional Yanluo gate:** In Yanluo repos, also runs `yanluo check . [--snapshot]` if not already included in `verify`.
+
+If an agent bypasses `complete` and manually edits `Tickets.md` to `DONE`, the **`Stop` hook** detects newly `DONE` tickets missing a `verified_by=tickets.mjs:` proof stamp (without flagging historical `DONE` tickets already committed in `git HEAD`) and forces verification before stopping.
+
+---
+
 ## Optional Yanluo Integration
 
 The Yanluo integration activates **automatically and only** in repositories that contain `yanluo.config.json`, `yanluo.snapshot.json`, `.yanluo/logs/last-run.json`, or `.yanluo/codebase-map.md`. Non-Yanluo projects see zero overhead or noise.
@@ -85,6 +105,7 @@ Create an optional `.ticket-tracker.json` in any repository root to customize be
   "file": "Tickets.md",
   "sessionStartContext": true,
   "stopReminder": true,
+  "requireCompleteProof": true,
   "yanluo": {
     "enabled": "auto",
     "stopCheckGate": true,
@@ -94,7 +115,7 @@ Create an optional `.ticket-tracker.json` in any repository root to customize be
 }
 ```
 
-Environment variable overrides are also supported: `TICKET_TRACKER_FILE`, `TICKET_TRACKER_SESSION_START=off`, `TICKET_TRACKER_STOP_REMINDER=off`, `TICKET_TRACKER_YANLUO=off`, `TICKET_TRACKER_YANLUO_GATE=off`, `YANLUO_BIN`.
+Environment variable overrides are also supported: `TICKET_TRACKER_FILE`, `TICKET_TRACKER_SESSION_START=off`, `TICKET_TRACKER_STOP_REMINDER=off`, `TICKET_TRACKER_REQUIRE_PROOF=off`, `TICKET_TRACKER_YANLUO=off`, `TICKET_TRACKER_YANLUO_GATE=off`, `YANLUO_BIN`.
 
 ---
 

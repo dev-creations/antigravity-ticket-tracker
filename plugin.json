@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "ticket-tracker",
   "displayName": "Ticket Tracker",
-  "version": "0.1.0",
-  "description": "Cross-project Tickets.md workflow for Antigravity: automatically captures open items in a verifiable 4-field ticket format, lists and works through tickets with lifecycle hooks, and optionally integrates with Yanluo verification logs and contract gates.",
+  "version": "0.2.0",
+  "description": "Cross-project Tickets.md workflow for Antigravity: captures open items in a verifiable 4-field format, enforces deterministic completion gates (verify exit 0, diff budget, forbidden paths, test integrity), and optionally integrates with Yanluo.",
   "author": {
     "name": "dev-creations",
     "url": "https://github.com/dev-creations"
