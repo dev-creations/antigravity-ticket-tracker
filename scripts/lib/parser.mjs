@@ -14,7 +14,11 @@ const STANDARD_FIELD_ORDER = [
   "status",
   "priority",
   "source",
+  "owner",
+  "derived_from",
+  "goal",
   "outcome",
+  "decisions",
   "constraints",
   "forbid_paths",
   "verify",
@@ -22,6 +26,7 @@ const STANDARD_FIELD_ORDER = [
   "ref",
   "proof",
   "notes",
+  "log",
 ];
 
 export const DEFAULT_HEADER = [
@@ -34,6 +39,7 @@ export const DEFAULT_HEADER = [
 
 const HEADING_RE = /^##\s+(T-\d+)\s*(?:·|-|:|—|\|)\s*(.+?)\s*$/;
 const FIELD_RE = /^-\s+(?:\*\*([A-Za-z0-9_-]+):\*\*|([A-Za-z0-9_-]+):)\s*(.*)$/;
+const SUB_BULLET_RE = /^\s+-\s+(.*)$/;
 
 export function normalizeStatus(value, fallback = "OPEN") {
   if (!value) return fallback;
@@ -47,6 +53,150 @@ export function normalizePriority(value, fallback = "P2") {
   return VALID_PRIORITIES.includes(up) ? up : fallback;
 }
 
+export function parseDecisionLine(raw) {
+  const s = String(raw || "").trim();
+  const resolvedMatch = /^\[(?:resolved|done|x)\]\s*(.+?)(?:\s*(?:->|→)\s*(.+))?$/i.exec(s);
+  if (resolvedMatch) {
+    return {
+      state: "resolved",
+      question: resolvedMatch[1].trim(),
+      answer: (resolvedMatch[2] || "").trim(),
+      raw: s,
+    };
+  }
+  const openMatch = /^\[(?:open\??|\s*)\]\s*(.+)$/i.exec(s);
+  if (openMatch) {
+    return {
+      state: "open",
+      question: openMatch[1].trim(),
+      answer: "",
+      raw: s,
+    };
+  }
+  const arrowSplit = /^(.+?)\s*(?:->|→)\s*(.+)$/.exec(s);
+  if (arrowSplit) {
+    return {
+      state: "resolved",
+      question: arrowSplit[1].trim(),
+      answer: arrowSplit[2].trim(),
+      raw: s,
+    };
+  }
+  return {
+    state: "open",
+    question: s,
+    answer: "",
+    raw: s,
+  };
+}
+
+export function formatDecisionLine(decision) {
+  if (typeof decision === "string") {
+    return formatDecisionLine(parseDecisionLine(decision));
+  }
+  if (decision.state === "resolved") {
+    return decision.answer
+      ? `[resolved] ${decision.question} -> ${decision.answer}`
+      : `[resolved] ${decision.question}`;
+  }
+  return `[open?] ${decision.question}`;
+}
+
+export function parseLogLine(raw) {
+  const s = String(raw || "").trim();
+  // Format: `2027-01-01T21:15Z` · `agent-1` · Summary... · **painpoint:** ... → **derived:** `T-002`
+  let rest = s;
+  let timestamp = "";
+  let agent = "";
+
+  const headMatch = /^`([^`]+)`\s*·\s*`([^`]+)`\s*·\s*(.*)$/.exec(rest);
+  if (headMatch) {
+    timestamp = headMatch[1].trim();
+    agent = headMatch[2].trim();
+    rest = headMatch[3].trim();
+  }
+
+  let derived = "";
+  let inboxId = "";
+  const derivedMatch = /\s*(?:→|->)\s*\*\*derived:\*\*\s*`?([A-Z]+-\d+)`?\s*$/i.exec(rest);
+  if (derivedMatch) {
+    derived = derivedMatch[1].toUpperCase();
+    rest = rest.slice(0, derivedMatch.index).trim();
+  } else {
+    const inboxMatch = /\s*(?:→|->)\s*\*\*inbox:\*\*\s*`?([A-Z]+-\d+)`?\s*$/i.exec(rest);
+    if (inboxMatch) {
+      inboxId = inboxMatch[1].toUpperCase();
+      rest = rest.slice(0, inboxMatch.index).trim();
+    }
+  }
+
+  let painpoint = "";
+  const painMatch = /\s*·\s*\*\*painpoint:\*\*\s*(.*)$/i.exec(rest);
+  if (painMatch) {
+    painpoint = painMatch[1].trim();
+    rest = rest.slice(0, painMatch.index).trim();
+  }
+
+  return {
+    timestamp,
+    agent,
+    summary: rest,
+    painpoint,
+    derived,
+    inboxId,
+    raw: s,
+  };
+}
+
+export function formatLogLine({
+  timestamp,
+  agent,
+  summary,
+  painpoint = "",
+  derived = "",
+  inboxId = "",
+}) {
+  const ts =
+    timestamp ||
+    new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+  const cleanSummary = String(summary || "").replace(/\s+/g, " ").trim();
+  const parts = [`\`${ts}\``, `\`${agent || "agent"}\``, cleanSummary];
+  let out = parts.join(" · ");
+  if (painpoint && String(painpoint).trim()) {
+    out += ` · **painpoint:** ${String(painpoint).replace(/\s+/g, " ").trim()}`;
+  }
+  if (derived) {
+    out += ` → **derived:** \`${String(derived).toUpperCase()}\``;
+  } else if (inboxId) {
+    out += ` → **inbox:** \`${String(inboxId).toUpperCase()}\``;
+  }
+  return out;
+}
+
+export function formatOwnerField({ id, lockedAt, phase }) {
+  if (!id) return "";
+  const meta = [];
+  if (lockedAt) meta.push(`locked: ${String(lockedAt).replace(/\.\d{3}Z$/, "Z")}`);
+  if (phase) meta.push(`phase: ${phase}`);
+  return meta.length > 0 ? `${id} (${meta.join(" · ")})` : id;
+}
+
+export function parseOwnerField(raw) {
+  const s = String(raw || "").trim();
+  if (!s || s === "—" || s === "-") return null;
+  const m = /^([^\s(]+)(?:\s*\((.+)\))?$/.exec(s);
+  if (!m) return { id: s, lockedAt: null, phase: null };
+  const id = m[1].trim();
+  const inside = m[2] || "";
+  const lockedMatch = /locked:\s*([^·)]+)/i.exec(inside);
+  const phaseMatch = /phase:\s*([^·)]+)/i.exec(inside);
+  return {
+    id,
+    lockedAt: lockedMatch ? lockedMatch[1].trim() : null,
+    phase: phaseMatch ? phaseMatch[1].trim() : null,
+  };
+}
+
 export function parseTicketsMarkdown(content) {
   if (!content || !content.trim()) {
     return { preamble: DEFAULT_HEADER, tickets: [] };
@@ -56,6 +206,7 @@ export function parseTicketsMarkdown(content) {
   const preambleLines = [];
   const tickets = [];
   let current = null;
+  let activeListKey = null;
 
   for (const line of lines) {
     const headingMatch = line.match(HEADING_RE);
@@ -65,8 +216,11 @@ export function parseTicketsMarkdown(content) {
         id: headingMatch[1].toUpperCase(),
         title: headingMatch[2].trim(),
         fields: {},
+        decisions: [],
+        logs: [],
         extraLines: [],
       };
+      activeListKey = null;
       continue;
     }
 
@@ -79,15 +233,47 @@ export function parseTicketsMarkdown(content) {
     if (fieldMatch) {
       const key = (fieldMatch[1] || fieldMatch[2]).trim().toLowerCase();
       const val = (fieldMatch[3] || "").trim();
-      current.fields[key] = val;
-    } else if (line.trim() !== "") {
+      if (key === "decisions") {
+        activeListKey = "decisions";
+        if (val && val !== "—" && val !== "-") {
+          current.decisions.push(parseDecisionLine(val));
+        }
+      } else if (key === "log") {
+        activeListKey = "log";
+        if (val && val !== "—" && val !== "-") {
+          current.logs.push(parseLogLine(val));
+        }
+      } else {
+        activeListKey = null;
+        current.fields[key] = val;
+      }
+      continue;
+    }
+
+    if (activeListKey) {
+      const subMatch = line.match(SUB_BULLET_RE);
+      if (subMatch) {
+        if (activeListKey === "decisions") {
+          current.decisions.push(parseDecisionLine(subMatch[1]));
+        } else if (activeListKey === "log") {
+          current.logs.push(parseLogLine(subMatch[1]));
+        }
+        continue;
+      }
+      if (line.trim() === "") {
+        activeListKey = null;
+        continue;
+      }
+    }
+
+    if (line.trim() !== "") {
+      activeListKey = null;
       current.extraLines.push(line);
     }
   }
 
   if (current) tickets.push(current);
 
-  // Normalize core fields on each parsed ticket.
   for (const t of tickets) {
     t.fields.status = normalizeStatus(t.fields.status, "OPEN");
     t.fields.priority = normalizePriority(t.fields.priority, "P2");
@@ -109,8 +295,31 @@ export function serializeTicket(ticket) {
   fields.priority = normalizePriority(fields.priority, "P2");
   if (!fields.source) fields.source = "manual";
 
+  const decisions = Array.isArray(ticket.decisions) ? ticket.decisions : [];
+  const logs = Array.isArray(ticket.logs) ? ticket.logs : [];
+
   const emitted = new Set();
   for (const key of STANDARD_FIELD_ORDER) {
+    if (key === "decisions") {
+      if (decisions.length > 0) {
+        lines.push("- **decisions:**");
+        for (const d of decisions) {
+          lines.push(`  - ${formatDecisionLine(d)}`);
+        }
+      }
+      emitted.add(key);
+      continue;
+    }
+    if (key === "log") {
+      if (logs.length > 0) {
+        lines.push("- **log:**");
+        for (const l of logs) {
+          lines.push(`  - ${typeof l === "string" ? l : formatLogLine(l)}`);
+        }
+      }
+      emitted.add(key);
+      continue;
+    }
     if (fields[key] !== undefined && fields[key] !== "") {
       lines.push(`- **${key}:** ${fields[key]}`);
       emitted.add(key);
@@ -222,4 +431,15 @@ export function hasConcreteVerify(ticket) {
     return false;
   }
   return true;
+}
+
+export function hasOpenDecisions(ticket) {
+  return (
+    Array.isArray(ticket?.decisions) &&
+    ticket.decisions.some((d) => d.state === "open")
+  );
+}
+
+export function getTicketGoal(ticket) {
+  return (ticket?.fields?.goal || ticket?.fields?.outcome || "").trim();
 }

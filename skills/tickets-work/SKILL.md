@@ -1,17 +1,17 @@
 ---
 name: tickets-work
 description: >-
-  Pick and execute a ticket from Tickets.md end-to-end: confirm scope and
-  constraints, mark IN_PROGRESS, implement changes, run a fresh independent
-  review on high-priority or large diffs, and close deterministically via
-  tickets.mjs complete (verify exit 0, diff budget, forbidden paths, test
-  integrity, and optional Yanluo check). Use when the user asks to work on,
+  Pick and execute a ticket from Tickets.md end-to-end: verify goal & product
+  decisions, check active agents for collisions, claim/lock the ticket, log
+  concise progress & painpoints (with automatic follow-up derivation), run a
+  fresh independent review on high-priority or large diffs, and close
+  deterministically via tickets.mjs complete. Use when the user asks to work on,
   fix, or finish tickets.
 ---
 
 # Work Through a Ticket in `Tickets.md`
 
-Execute one bounded ticket cleanly with **deterministic code-enforced verification gates** and transparent status updates.
+Execute one bounded ticket cleanly with **agent locking, concise worklogs, automatic painpoint derivation, and deterministic code-enforced verification gates**.
 
 ## Helper Script
 
@@ -19,53 +19,85 @@ Use `../../scripts/tickets.mjs` relative to this `SKILL.md` file (`--cwd "<works
 
 ## Workflow
 
-1. **Select the ticket:**
+1. **Select the ticket & verify the Zielbild:**
    - If the user named a ticket ID (e.g., `T-004`), inspect it via `list --cwd "<workspace-root>" --json`.
    - Otherwise pick the highest-priority actionable `OPEN` ticket:
      ```bash
      node "<plugin-root>/scripts/tickets.mjs" next --cwd "<workspace-root>" --json
      ```
-   - Refuse to start a `NEEDS_DECISION` ticket blindly; ask the user to resolve the question in `notes` first.
+   - **Never guess product decisions:** If the ticket is `NEEDS_DECISION`, has `[open?]` decisions, or lacks a clear `goal` (Zielbild) that cannot be safely derived from existing requirements/code, pause and ask the user first. Record the user's answer via `tickets.mjs decide <ID> --answer "..."`.
 
-2. **Check project context before editing:**
-   - Read the repo's `AGENTS.md` / `GEMINI.md` if present.
-   - If the workspace uses Yanluo and `.yanluo/codebase-map.md` (or an injected map in `AGENTS.md`) or `.yanluo/logs/failures.md` exists, inspect the relevant section first.
-   - Briefly restate the ticket's `outcome`, `constraints`, `verify` command, and `budget` so scope is unambiguous before writing code.
+2. **Check active agents & project context before editing:**
+   - Check who else is working in this repo and what was recently changed:
+     ```bash
+     node "<plugin-root>/scripts/tickets.mjs" agents --cwd "<workspace-root>"
+     ```
+   - Read the repo's `AGENTS.md` / `GEMINI.md` and (in Yanluo repos) `.yanluo/codebase-map.md` / `.yanluo/logs/failures.md`.
+   - Briefly restate the ticket's `goal`, `constraints`, `verify` command, and `budget`.
 
-3. **Mark `IN_PROGRESS`:**
+3. **Claim & lock the ticket (`IN_PROGRESS`):**
    ```bash
-   node "<plugin-root>/scripts/tickets.mjs" update T-001 --cwd "<workspace-root>" --status IN_PROGRESS
+   node "<plugin-root>/scripts/tickets.mjs" claim T-001 \
+     --cwd "<workspace-root>" \
+     --agent "<your-agent-id>" \
+     --phase implementing \
+     --scope "path/to/module/,path/to/file.ts" \
+     --summary "Starting implementation of T-001."
    ```
+   - If `claim` reports a lock conflict with another active agent, pick a different ticket instead of colliding. If it reports a path overlap, coordinate carefully around the other agent's scope.
 
-4. **Implement within `constraints` and `budget`:**
+4. **Implement within `constraints` and `budget`, logging milestones & painpoints:**
    - Never edit forbidden paths listed in `constraints` / `forbid_paths`.
-   - Never weaken tests, add `.skip`/`.only`/`@ts-ignore`/`#[ignore]`, or soften Yanluo contracts (`@case`, `@http`, `@ui.action`, `@state`, `@story`, `@cleanup`) just to get a green exit code.
+   - Never weaken tests, add `.skip`/`.only`/`@ts-ignore`/`#[ignore]`, or soften Yanluo contracts (`@case`, `@http`, `@ui.action`, `@state`, `@story`, `@cleanup`).
+   - Log concise **1–2 sentence** updates as you reach milestones or hit friction:
+     ```bash
+     # Progress update
+     node "<plugin-root>/scripts/tickets.mjs" log T-001 \
+       --cwd "<workspace-root>" \
+       --agent "<your-agent-id>" \
+       --phase verifying \
+       --files "src/foo.ts" \
+       --summary "Replaced hardcoded defaults in foo.ts and updated unit tests."
+
+     # With technical painpoint -> auto-creates linked OPEN ticket
+     node "<plugin-root>/scripts/tickets.mjs" log T-001 \
+       --cwd "<workspace-root>" \
+       --agent "<your-agent-id>" \
+       --summary "Finished core refactor." \
+       --painpoint "Helper module mixes proxy logic with demo fixtures in one 2.5k-line file." \
+       --painpoint-title "Split generic proxy from demo fixtures" \
+       --painpoint-verify "npm test -- proxy"
+
+     # With product/ambiguous painpoint (no --painpoint-verify) -> queues in .tickets/inbox.json for user approval
+     node "<plugin-root>/scripts/tickets.mjs" log T-001 \
+       --cwd "<workspace-root>" \
+       --agent "<your-agent-id>" \
+       --summary "Blocked on config schema choice." \
+       --painpoint "Unclear whether custom fixtures should live in yanluo.config.json or a separate file."
+     ```
    - Loop: edit → test → inspect output → fix (max 3 focused fix loops).
-   - For UI changes in projects without a Yanluo browser `@story`, verify visually with the built-in `browser` subagent and record the screenshot/evidence path in `--ref`.
 
 5. **Independent Fresh Review (recommended for `P0`/`P1` tickets or diffs > 150 lines):**
    - Delegate a **fresh read-only subagent** (e.g., `research`) that has **not** seen your implementation reasoning.
-   - Give it **only**: the ticket text (`outcome`, `constraints`, `verify`, `budget`) and the current `git diff`.
-   - Ask it one sharp question:
-     > *"Review this diff against the ticket. Check whether constraints were respected, any tests/assertions were weakened, or edge cases were missed. Reply strictly `PASS` or `FAIL` with up to 5 `file:line` items."*
-   - Fix any valid `FAIL` findings before proceeding (max 2 review rounds; if unresolved, park the ticket).
+   - Give it **only**: the ticket text (`goal`, `constraints`, `verify`, `budget`) and the current `git diff`.
+   - Ask it strictly for `PASS` or `FAIL` with up to 5 `file:line` items. Fix valid `FAIL` findings (max 2 review rounds).
 
 6. **Close deterministically via `complete` (never edit `DONE` by hand):**
-   Run the code-enforced completion gate — it executes `verify`, checks `forbid_paths` / `constraints`, enforces the `budget` diff cap, scans for test weakening, runs `yanluo check . [--snapshot]` when applicable, and stamps `- **proof:** verified_by=tickets.mjs:complete ...`:
+   `complete` executes all 5 verification gates, stamps `proof`, appends the final worklog line, releases the agent lock, and records the handover for other agents:
    ```bash
    node "<plugin-root>/scripts/tickets.mjs" complete T-001 \
      --cwd "<workspace-root>" \
+     --agent "<your-agent-id>" \
      --review-verdict PASS \
      --notes "Concise summary of what changed and what a reviewer should inspect first"
    ```
-   - If `complete` exits non-zero, read the failing gate (`forbidden_paths`, `diff_budget`, `test_integrity`, `verify_command`, or `yanluo_check`), fix the root cause, and rerun `complete`.
-   - Only pass `--allow-test-changes` if removing obsolete tests is genuinely part of the ticket's outcome, and explain why in `--notes`.
 
-7. **If blocked after 3 loops or needing a human decision — park honestly:**
+7. **If blocked after 3 loops or needing a human decision — release & park honestly:**
    ```bash
-   node "<plugin-root>/scripts/tickets.mjs" update T-001 \
+   node "<plugin-root>/scripts/tickets.mjs" release T-001 \
      --cwd "<workspace-root>" \
+     --agent "<your-agent-id>" \
      --status PARKED \
+     --summary "Tried X; blocked by Y; needs human decision on Z." \
      --notes "Tried: ... Blocked by: ... Decision needed: ..."
    ```
-   Log any newly discovered out-of-scope bugs as separate `OPEN` tickets via `tickets.mjs add` instead of expanding the current diff.

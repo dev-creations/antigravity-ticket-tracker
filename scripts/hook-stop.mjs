@@ -24,6 +24,10 @@ import {
   hasVerificationProof,
   readTicketsAtGitHead,
 } from "./lib/verify.mjs";
+import {
+  loadAgentsRegistry,
+  releaseAgentTicket,
+} from "./lib/agents.mjs";
 
 function wasRecentlyModified(filePath, windowMs = 90_000) {
   try {
@@ -133,7 +137,32 @@ function main() {
     }
   }
 
-  // 4. Ticket hygiene checks (low-noise).
+  // 4. Reconcile any dangling active agent locks whose ticket is no longer IN_PROGRESS.
+  if (exists) {
+    try {
+      const registry = loadAgentsRegistry(workspaceRoot, config);
+      for (const a of registry.agents) {
+        if (a.status !== "idle" && a.ticket_id) {
+          const t = doc.tickets.find(
+            (item) => item.id.toUpperCase() === String(a.ticket_id).toUpperCase()
+          );
+          if (!t || t.fields.status !== "IN_PROGRESS") {
+            releaseAgentTicket(workspaceRoot, config, {
+              agent: a.id,
+              ticketId: a.ticket_id,
+              ticketTitle: t?.title || a.ticket_title || "",
+              outcomeStatus: t?.fields?.status || "CLOSED",
+              summary: t?.fields?.notes || `Reconciled lock on ${a.ticket_id}`,
+            });
+          }
+        }
+      }
+    } catch {
+      // Non-fatal reconciliation.
+    }
+  }
+
+  // 5. Ticket hygiene checks (low-noise).
   if (config.stopReminder) {
     const inProgress = exists
       ? doc.tickets.filter((t) => t.fields.status === "IN_PROGRESS")
@@ -142,8 +171,9 @@ function main() {
     if (inProgress.length > 0) {
       const ids = inProgress.map((t) => t.id).join(", ");
       reasons.push(
-        `Ticket(s) ${ids} are still marked IN_PROGRESS in ${ticketsFileName}. ` +
-          `Close them via \`tickets.mjs complete <ID>\` (or mark PARKED with blocker & decision needed) before stopping.`
+        `Ticket(s) ${ids} are still marked IN_PROGRESS (locked) in ${ticketsFileName}. ` +
+          `Log your work via \`tickets.mjs log <ID>\` and close via \`tickets.mjs complete <ID>\` ` +
+          `(or release/park via \`tickets.mjs release <ID> --status PARKED|OPEN\`) before stopping.`
       );
     } else if (
       git.changedFiles.length > 0 &&

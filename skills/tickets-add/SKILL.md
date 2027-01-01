@@ -2,8 +2,9 @@
 name: tickets-add
 description: >-
   Capture open items, bugs, follow-up tasks, or rough notes into the active
-  project's Tickets.md in a structured, verifiable 4-field format. Use when the
-  user wants to log tasks, turn notes into tickets, or persist unfinished work.
+  project's Tickets.md in a structured format with goal (Zielbild), decisions,
+  and 4 verification edges. Use when the user wants to log tasks, turn notes
+  into tickets, or persist unfinished work.
 ---
 
 # Capture Tickets into `Tickets.md`
@@ -20,13 +21,14 @@ Use the bundled zero-dependency Node.js CLI located at `../../scripts/tickets.mj
    ```bash
    node "<plugin-root>/scripts/tickets.mjs" list --cwd "<workspace-root>" --status OPEN,IN_PROGRESS,PARKED,NEEDS_DECISION
    ```
-2. **Shape each item into 4 verification edges:**
-   - `outcome`: Concrete observable state (not "work on X").
-   - `constraints`: Paths or patterns that must not change (e.g., `migrations/`, secrets, public APIs, existing tests).
+2. **Shape each item with a clear Zielbild (`goal`) and 4 verification edges:**
+   - `goal`: Concrete observable end state and product/technical intent (not "work on X").
+   - `decisions`: Record any open product decisions with `--decisions "[open?] Question..."` (all product decisions belong to the user unless clearly derivable from existing requirements/code).
+   - `constraints` & `forbid_paths`: Paths or patterns that must not change (e.g., `migrations/`, `examples/`, secrets, existing tests).
    - `verify`: One deterministic shell command that exits `0` only when done. Check `package.json`, `Cargo.toml`, `Makefile`, or `yanluo.config.json` to pick a real command that exists in this repository.
    - `budget`: Realistic cap (default `45 min · diff <= 500 lines`).
 3. **Handle vague or human-gated items honestly:**
-   - If an item has **no deterministic `verify` command** or needs a product/architecture decision, do **not** invent a fake check. Add it with `--status NEEDS_DECISION` and put the exact human decision required into `--notes`.
+   - If an item has **no deterministic `verify` command** or has an **open product decision**, do **not** invent a fake check or guess the product choice. Add it with `--decisions "[open?] ..."` (which automatically sets `NEEDS_DECISION`) and ask the user.
 4. **Persist via the helper CLI** (one command per new ticket, or `update` if refining an existing ticket):
    ```bash
    node "<plugin-root>/scripts/tickets.mjs" add \
@@ -34,8 +36,9 @@ Use the bundled zero-dependency Node.js CLI located at `../../scripts/tickets.mj
      --title "Short imperative title" \
      --priority P1 \
      --source session \
-     --outcome "Concrete end state" \
+     --goal "Concrete target state (Zielbild)" \
      --constraints "Do not touch migrations/ or weaken tests" \
+     --forbid_paths "migrations/" \
      --verify "npm run typecheck && npm test -- billing" \
      --budget "45 min · diff <= 500 lines" \
      --notes "Context or repro details"

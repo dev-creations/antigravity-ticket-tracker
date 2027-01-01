@@ -780,3 +780,280 @@ test("Stop hook catches newly unverified manual DONE edits without flagging comm
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("parser round-trips goal, owner, derived_from, multi-line decisions, and worklogs", () => {
+  const sample = `# Tickets
+
+## T-001 · Remove hardcoded fixtures
+- **status:** IN_PROGRESS
+- **priority:** P1
+- **source:** session
+- **owner:** agent-1 (locked: 2027-01-01T21:15Z · phase: implementing)
+- **derived_from:** T-000
+- **goal:** All runtime drivers use domain-neutral defaults.
+- **decisions:**
+  - [resolved] Keep examples self-contained? -> Yes
+  - [open?] Support custom stub overrides in yanluo.config.json?
+- **constraints:** Do not touch examples/
+- **verify:** \`cargo test --workspace\`
+- **budget:** 60 min · diff <= 400 lines
+- **log:**
+  - \`2027-01-01T21:15Z\` · \`agent-1\` · Claimed ticket and audited files.
+  - \`2027-01-01T21:25Z\` · \`agent-1\` · Cleaned nextjs.rs. · **painpoint:** build-bundle.mjs is monolithic. → **derived:** \`T-002\`
+`;
+
+  const doc = parseTicketsMarkdown(sample);
+  assert.equal(doc.tickets.length, 1);
+  const t = doc.tickets[0];
+  assert.equal(t.fields.goal, "All runtime drivers use domain-neutral defaults.");
+  assert.equal(t.fields.derived_from, "T-000");
+  assert.equal(t.decisions.length, 2);
+  assert.equal(t.decisions[0].state, "resolved");
+  assert.equal(t.decisions[0].answer, "Yes");
+  assert.equal(t.decisions[1].state, "open");
+  assert.equal(t.logs.length, 2);
+  assert.equal(t.logs[1].painpoint, "build-bundle.mjs is monolithic.");
+  assert.equal(t.logs[1].derived, "T-002");
+
+  const out = serializeTicketsMarkdown(doc);
+  const reparsed = parseTicketsMarkdown(out);
+  assert.equal(reparsed.tickets[0].decisions.length, 2);
+  assert.equal(reparsed.tickets[0].logs.length, 2);
+  assert.equal(reparsed.tickets[0].logs[1].derived, "T-002");
+});
+
+test("multi-agent claim locking, overlap warnings, hybrid painpoint derivation, decide, inbox, and handover", () => {
+  const dir = mkTempDir("multi-agent");
+  try {
+    initGitRepo(dir);
+
+    // 1. Add ticket with open product decision -> automatically NEEDS_DECISION
+    const addDec = JSON.parse(
+      runCli([
+        "add",
+        "--cwd",
+        dir,
+        "--title",
+        "Refactor runtime stubs",
+        "--goal",
+        "Use generic defaults in all runtime drivers",
+        "--decisions",
+        "[open?] Keep custom override hook in config?",
+        "--verify",
+        `\`"${process.execPath}" -e "process.exit(0)"\``,
+        "--json",
+      ])
+    );
+    assert.equal(addDec.ticket.id, "T-001");
+    assert.equal(addDec.ticket.fields.status, "NEEDS_DECISION");
+
+    // Claiming NEEDS_DECISION ticket must be refused until user decides
+    const claimBlocked = runCliExpectFail([
+      "claim",
+      "T-001",
+      "--cwd",
+      dir,
+      "--agent",
+      "agent-a",
+      "--json",
+    ]);
+    assert.equal(claimBlocked.status, 1);
+
+    // Resolve decision -> auto-transitions NEEDS_DECISION -> OPEN
+    const decided = JSON.parse(
+      runCli([
+        "decide",
+        "T-001",
+        "--cwd",
+        dir,
+        "--answer",
+        "Defer custom overrides to a follow-up ticket",
+        "--json",
+      ])
+    );
+    assert.equal(decided.ticket.fields.status, "OPEN");
+
+    // Add a second OPEN ticket
+    runCli([
+      "add",
+      "--cwd",
+      dir,
+      "--title",
+      "Harden analyzer parser",
+      "--goal",
+      "Eliminate panics on malformed comments",
+      "--verify",
+      `\`"${process.execPath}" -e "process.exit(0)"\``,
+    ]);
+
+    // 2. agent-a claims T-001 with path scope
+    const claimA = JSON.parse(
+      runCli([
+        "claim",
+        "T-001",
+        "--cwd",
+        dir,
+        "--agent",
+        "agent-a",
+        "--scope",
+        "src/drivers/bundle.mjs",
+        "--summary",
+        "Started cleaning bundle stubs.",
+        "--json",
+      ])
+    );
+    assert.equal(claimA.ok, true);
+    assert.equal(claimA.ticket.fields.status, "IN_PROGRESS");
+    assert.match(claimA.ticket.fields.owner, /^agent-a /);
+    // .tickets/.gitignore auto-created
+    assert.ok(fs.existsSync(path.join(dir, ".tickets", ".gitignore")));
+
+    // 3. agent-b tries to claim T-001 -> refused (locked by active agent-a)
+    const claimConflict = JSON.parse(
+      runCliExpectFail([
+        "claim",
+        "T-001",
+        "--cwd",
+        dir,
+        "--agent",
+        "agent-b",
+        "--json",
+      ]).stdout
+    );
+    assert.equal(claimConflict.ok, false);
+    assert.equal(claimConflict.conflict.id, "agent-a");
+
+    // 4. agent-b claims T-002 with overlapping path -> succeeds with overlap warning!
+    const claimB = JSON.parse(
+      runCli([
+        "claim",
+        "T-002",
+        "--cwd",
+        dir,
+        "--agent",
+        "agent-b",
+        "--scope",
+        "src/drivers/",
+        "--json",
+      ])
+    );
+    assert.equal(claimB.ok, true);
+    assert.equal(claimB.overlaps.length, 1);
+    assert.deepEqual(claimB.overlaps[0].agents.sort(), ["agent-a", "agent-b"]);
+
+    // 5. Hybrid painpoint derivation:
+    // 5a. Technical painpoint WITH verify -> auto-creates OPEN ticket T-003 (derived_from: T-001)
+    const logTech = JSON.parse(
+      runCli([
+        "log",
+        "T-001",
+        "--cwd",
+        dir,
+        "--agent",
+        "agent-a",
+        "--phase",
+        "verifying",
+        "--summary",
+        "Replaced hardcoded defaults in bundle.mjs.",
+        "--painpoint",
+        "bundle.mjs mixes generic proxy and demo stubs in one file.",
+        "--painpoint-title",
+        "Split generic RSC proxy from stubs",
+        "--painpoint-verify",
+        `\`"${process.execPath}" -e "process.exit(0)"\``,
+        "--json",
+      ])
+    );
+    assert.equal(logTech.derived.mode, "ticket_created");
+    assert.equal(logTech.derived.ticket.id, "T-003");
+    assert.equal(logTech.derived.ticket.fields.status, "OPEN");
+    assert.equal(logTech.derived.ticket.fields.derived_from, "T-001");
+
+    // 5b. Product/ambiguous painpoint WITHOUT verify -> queued in .tickets/inbox.json as PP-001
+    const logInbox = JSON.parse(
+      runCli([
+        "log",
+        "T-001",
+        "--cwd",
+        dir,
+        "--agent",
+        "agent-a",
+        "--summary",
+        "Checked config options.",
+        "--painpoint",
+        "Should custom mock overrides live inside yanluo.config.json or a separate fixtures file?",
+        "--json",
+      ])
+    );
+    assert.equal(logInbox.derived.mode, "inbox");
+    assert.equal(logInbox.derived.item.id, "PP-001");
+
+    // Promote PP-001 from inbox -> creates T-004 [NEEDS_DECISION]
+    const approved = JSON.parse(
+      runCli(["inbox", "approve", "PP-001", "--cwd", dir, "--json"])
+    );
+    assert.equal(approved.ok, true);
+    assert.equal(approved.ticket.id, "T-004");
+    assert.equal(approved.ticket.fields.status, "NEEDS_DECISION");
+    assert.equal(approved.ticket.fields.derived_from, "T-001");
+
+    // 6. SessionStart hook surfaces active agents & overlaps
+    const startOut = runHook(HOOK_START, { workspacePaths: [dir], cwd: dir });
+    const startMsg = startOut.injectSteps[0].systemMessage.systemMessage;
+    assert.match(startMsg, /Active agents \(2\)/);
+    assert.match(startMsg, /path overlap/);
+
+    // 7. Complete T-001 -> releases agent-a lock, clears owner, records handover
+    fs.writeFileSync(path.join(dir, "index.js"), "export const x = 42;\n");
+    const doneA = JSON.parse(
+      runCli([
+        "complete",
+        "T-001",
+        "--cwd",
+        dir,
+        "--agent",
+        "agent-a",
+        "--notes",
+        "Cleaned defaults and verified.",
+        "--json",
+      ])
+    );
+    assert.equal(doneA.ok, true);
+    assert.equal(doneA.ticket.fields.owner, undefined);
+
+    const agentsState = JSON.parse(runCli(["agents", "--cwd", dir, "--json"]));
+    assert.equal(agentsState.active.length, 1);
+    assert.equal(agentsState.active[0].id, "agent-b");
+    assert.equal(agentsState.recentHandovers.length, 1);
+    assert.equal(agentsState.recentHandovers[0].ticket_id, "T-001");
+    assert.equal(agentsState.recentHandovers[0].outcome_status, "DONE");
+
+    // 8. Release T-002 as PARKED -> clears lock and records handover
+    const relB = JSON.parse(
+      runCli([
+        "release",
+        "T-002",
+        "--cwd",
+        dir,
+        "--agent",
+        "agent-b",
+        "--status",
+        "PARKED",
+        "--summary",
+        "Waiting on parser spec clarification.",
+        "--json",
+      ])
+    );
+    assert.equal(relB.ok, true);
+    assert.equal(relB.ticket.fields.status, "PARKED");
+    assert.equal(relB.ticket.fields.owner, undefined);
+
+    // Events stream captured lifecycle events for UI animations
+    const statusJson = JSON.parse(runCli(["status", "--cwd", dir, "--json"]));
+    assert.ok(statusJson.recentEvents.some((e) => e.type === "claim"));
+    assert.ok(statusJson.recentEvents.some((e) => e.type === "complete"));
+    assert.ok(statusJson.recentEvents.some((e) => e.type === "park"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

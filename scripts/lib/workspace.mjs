@@ -5,6 +5,8 @@ import { execFileSync } from "node:child_process";
 
 const DEFAULT_CONFIG = {
   file: "Tickets.md",
+  runtimeDir: ".tickets",
+  agentLockTimeoutMin: 30,
   sessionStartContext: true,
   stopReminder: true,
   requireCompleteProof: true,
@@ -141,8 +143,22 @@ export function loadConfig(workspaceRoot) {
     ? safeReadJson(path.join(workspaceRoot, ".ticket-tracker.json")) || {}
     : {};
 
+  const parsedLockTimeout = Number.parseInt(
+    process.env.TICKET_TRACKER_LOCK_TIMEOUT_MIN ||
+      String(fileConfig.agentLockTimeoutMin ?? DEFAULT_CONFIG.agentLockTimeoutMin),
+    10
+  );
+
   const merged = {
     file: process.env.TICKET_TRACKER_FILE || fileConfig.file || DEFAULT_CONFIG.file,
+    runtimeDir:
+      process.env.TICKET_TRACKER_RUNTIME_DIR ||
+      fileConfig.runtimeDir ||
+      DEFAULT_CONFIG.runtimeDir,
+    agentLockTimeoutMin:
+      Number.isFinite(parsedLockTimeout) && parsedLockTimeout > 0
+        ? parsedLockTimeout
+        : DEFAULT_CONFIG.agentLockTimeoutMin,
     sessionStartContext: parseBoolEnv(
       "TICKET_TRACKER_SESSION_START",
       fileConfig.sessionStartContext ?? DEFAULT_CONFIG.sessionStartContext
@@ -213,6 +229,7 @@ export function getGitStatus(workspaceRoot, ticketsFileName = "Tickets.md") {
       }
       if (
         lower.startsWith(".yanluo/") ||
+        lower.startsWith(".tickets/") ||
         lower.endsWith(".md") ||
         lower.endsWith(".txt")
       ) {

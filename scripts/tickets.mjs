@@ -7,11 +7,18 @@ import {
 } from "./lib/workspace.mjs";
 import {
   countByStatus,
+  formatLogLine,
+  formatOwnerField,
+  getTicketGoal,
   hasConcreteVerify,
+  hasOpenDecisions,
   loadTicketsFile,
   nextTicketId,
   normalizePriority,
   normalizeStatus,
+  parseDecisionLine,
+  parseLogLine,
+  parseOwnerField,
   saveTicketsFile,
   sortTicketsForTriage,
 } from "./lib/parser.mjs";
@@ -35,26 +42,47 @@ import {
   runVerifyCommand,
   stripSurroundingBackticks,
 } from "./lib/verify.mjs";
+import {
+  addInboxItem,
+  appendEvent,
+  claimAgentTicket,
+  computePathOverlaps,
+  heartbeatAgent,
+  isAgentStale,
+  loadAgentsRegistry,
+  loadInbox,
+  normalizePathList,
+  pruneStaleAgents,
+  readRecentEvents,
+  releaseAgentTicket,
+  resolveAgentIdentity,
+  updateInboxItem,
+} from "./lib/agents.mjs";
 
 function parseArgs(argv) {
   const positional = [];
   const flags = {};
+  const multi = {};
   for (let i = 0; i < argv.length; i++) {
     const token = argv[i];
     if (token.startsWith("--")) {
       const key = token.slice(2);
       const next = argv[i + 1];
+      let val = true;
       if (next !== undefined && !next.startsWith("--")) {
-        flags[key] = next;
+        val = next;
         i++;
-      } else {
-        flags[key] = true;
+      }
+      flags[key] = val;
+      if (typeof val === "string") {
+        if (!multi[key]) multi[key] = [];
+        multi[key].push(val);
       }
     } else {
       positional.push(token);
     }
   }
-  return { command: positional[0] || "help", args: positional.slice(1), flags };
+  return { command: positional[0] || "help", args: positional.slice(1), flags, multi };
 }
 
 function getWorkspace(flags) {
@@ -66,6 +94,135 @@ function printJson(obj) {
   process.stdout.write(`${JSON.stringify(obj, null, 2)}\n`);
 }
 
+function isConcreteVerifyValue(val) {
+  const v = String(val || "").trim();
+  return (
+    v !== "" &&
+    v !== "—" &&
+    v !== "-" &&
+    v.toLowerCase() !== "none" &&
+    v.toLowerCase() !== "tbd"
+  );
+}
+
+function collectDecisionInputs(flags, multi) {
+  const items = [];
+  if (Array.isArray(multi?.decision)) {
+    items.push(...multi.decision);
+  }
+  if (typeof flags.decisions === "string" && flags.decisions.trim()) {
+    for (const part of flags.decisions.split(/\s*;;\s*|\r?\n/)) {
+      if (part.trim()) items.push(part.trim());
+    }
+  }
+  return items.map((raw) => parseDecisionLine(raw));
+}
+
+function derivePainpoint({
+  workspaceRoot,
+  config,
+  doc,
+  parentTicketId,
+  identity,
+  painpoint,
+  painpointTitle,
+  painpointVerify,
+  painpointPriority,
+  deriveDecision,
+}) {
+  const cleanPain = String(painpoint || "").trim();
+  if (!cleanPain) return null;
+
+  const hasVerify = isConcreteVerifyValue(painpointVerify);
+  const title =
+    String(painpointTitle || "").trim() ||
+    cleanPain.split(/[.!?\n]/)[0].trim().slice(0, 88) ||
+    `Follow up painpoint from ${parentTicketId}`;
+  const priority = normalizePriority(painpointPriority, "P2");
+
+  // Hybrid rule:
+  // 1. Concrete verify command (or explicit --derive-decision) -> create deduplicated ticket immediately.
+  // 2. Ambiguous / product painpoint without verify -> queue in .tickets/inbox.json for 1-click approval.
+  if (hasVerify || deriveDecision) {
+    const slug = title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 40);
+    const source = `painpoint:${parentTicketId}:${slug || "item"}`;
+    const existing = doc.tickets.find(
+      (t) =>
+        t.fields.status !== "DONE" &&
+        (t.fields.source === source ||
+          t.title.trim().toLowerCase() === title.toLowerCase())
+    );
+    if (existing) {
+      return { mode: "ticket_existing", ticket: existing };
+    }
+
+    const newTicket = {
+      id: nextTicketId(doc.tickets),
+      title,
+      fields: {
+        status: hasVerify ? "OPEN" : "NEEDS_DECISION",
+        priority,
+        source,
+        derived_from: parentTicketId,
+        goal: `Resolve painpoint surfaced during ${parentTicketId}: ${cleanPain}`,
+        constraints: "Do not weaken existing tests or touch unrelated files",
+        verify: hasVerify ? String(painpointVerify).trim() : "—",
+        budget: "45 min · diff <= 400 lines",
+        notes: hasVerify
+          ? `Auto-derived from painpoint logged on ${parentTicketId} by ${identity.id}.`
+          : `Auto-derived from painpoint logged on ${parentTicketId}; needs product decision or verify command.`,
+      },
+      decisions: hasVerify
+        ? []
+        : [
+            parseDecisionLine(
+              `[open?] How should we address this painpoint from ${parentTicketId}: ${cleanPain}`
+            ),
+          ],
+      logs: [],
+      extraLines: [],
+    };
+    doc.tickets.push(newTicket);
+    appendEvent(workspaceRoot, config, {
+      type: "derived_ticket",
+      agent_id: identity.id,
+      agent_label: identity.label,
+      agent_color: identity.color,
+      ticket_id: newTicket.id,
+      ticket_title: newTicket.title,
+      parent_ticket_id: parentTicketId,
+      to_status: newTicket.fields.status,
+      summary: `Auto-derived ${newTicket.id} from ${parentTicketId} painpoint: ${cleanPain}`,
+    });
+    return { mode: "ticket_created", ticket: newTicket };
+  }
+
+  const inboxRes = addInboxItem(workspaceRoot, config, {
+    ticketId: parentTicketId,
+    agent: identity,
+    title,
+    painpoint: cleanPain,
+    suggestedPriority: priority,
+    suggestedVerify: null,
+  });
+  if (inboxRes.action === "added") {
+    appendEvent(workspaceRoot, config, {
+      type: "inbox_add",
+      agent_id: identity.id,
+      agent_label: identity.label,
+      agent_color: identity.color,
+      ticket_id: parentTicketId,
+      inbox_id: inboxRes.item.id,
+      summary: `Logged painpoint proposal ${inboxRes.item.id}: ${inboxRes.item.title}`,
+    });
+  }
+  return { mode: "inbox", item: inboxRes.item, action: inboxRes.action };
+}
+
 function cmdStatus(workspaceRoot, flags) {
   const config = loadConfig(workspaceRoot);
   const filePath = getTicketsFilePath(workspaceRoot, config);
@@ -75,6 +232,14 @@ function cmdStatus(workspaceRoot, flags) {
   const yanluo = detectYanluo(workspaceRoot, config);
   const lastRun = readLastRun(yanluo);
   const unsynced = findUnsyncedFailures(doc.tickets, lastRun);
+  const registry = loadAgentsRegistry(workspaceRoot, config);
+  const timeoutMin = config.agentLockTimeoutMin ?? 30;
+  const activeAgents = registry.agents
+    .filter((a) => a.status !== "idle")
+    .map((a) => ({ ...a, stale: isAgentStale(a, timeoutMin) }));
+  const overlaps = computePathOverlaps(registry.agents, timeoutMin);
+  const inbox = loadInbox(workspaceRoot, config);
+  const pendingInbox = inbox.items.filter((it) => it.status === "pending");
 
   const payload = {
     workspace: workspaceRoot,
@@ -89,9 +254,25 @@ function cmdStatus(workspaceRoot, flags) {
         status: t.fields.status,
         priority: t.fields.priority,
         source: t.fields.source,
+        owner: parseOwnerField(t.fields.owner),
+        goal: getTicketGoal(t),
+        openDecisions: (t.decisions || []).filter((d) => d.state === "open").length,
         verify: t.fields.verify || "",
         notes: t.fields.notes || "",
+        lastLog: t.logs?.length ? t.logs[t.logs.length - 1] : null,
       })),
+    agents: {
+      activeCount: activeAgents.filter((a) => !a.stale).length,
+      staleCount: activeAgents.filter((a) => a.stale).length,
+      active: activeAgents,
+      overlaps,
+      recentHandovers: registry.recent_handovers.slice(0, 8),
+    },
+    inbox: {
+      pendingCount: pendingInbox.length,
+      pending: pendingInbox,
+    },
+    recentEvents: readRecentEvents(workspaceRoot, config, 20),
     yanluo: {
       detected: yanluo.detected,
       binaryAvailable: yanluo.binaryAvailable,
@@ -121,6 +302,14 @@ function cmdStatus(workspaceRoot, flags) {
       `${counts.OPEN} OPEN · ${counts.IN_PROGRESS} IN_PROGRESS · ` +
       `${counts.PARKED} PARKED · ${counts.NEEDS_DECISION} NEEDS_DECISION · ${counts.DONE} DONE`
   );
+  if (activeAgents.length > 0 || pendingInbox.length > 0) {
+    console.log(
+      `Agents: ${payload.agents.activeCount} active` +
+        (payload.agents.staleCount > 0 ? ` (${payload.agents.staleCount} stale)` : "") +
+        (overlaps.length > 0 ? ` · ${overlaps.length} path overlap(s)` : "") +
+        ` · Painpoint Inbox: ${pendingInbox.length} pending`
+    );
+  }
   if (yanluo.detected) {
     const lr = payload.yanluo.lastRun;
     const lrSummary = lr
@@ -167,9 +356,17 @@ function cmdList(workspaceRoot, flags) {
 
   for (const t of tickets) {
     const verify = t.fields.verify || "—";
+    const owner = parseOwnerField(t.fields.owner);
+    const ownerTag = owner ? ` @${owner.id}` : "";
     console.log(
-      `${t.id} [${t.fields.status}] (${t.fields.priority}) ${t.title} | verify: ${verify}`
+      `${t.id} [${t.fields.status}] (${t.fields.priority})${ownerTag} ${t.title} | verify: ${verify}`
     );
+    const openDecs = (t.decisions || []).filter((d) => d.state === "open");
+    if (openDecs.length > 0) {
+      for (const d of openDecs) {
+        console.log(`    decision?: ${d.question}`);
+      }
+    }
     if (
       (t.fields.status === "PARKED" || t.fields.status === "NEEDS_DECISION") &&
       t.fields.notes &&
@@ -186,7 +383,7 @@ function cmdNext(workspaceRoot, flags) {
   const { doc } = loadTicketsFile(filePath);
 
   const openTickets = sortTicketsForTriage(doc.tickets).filter(
-    (t) => t.fields.status === "OPEN"
+    (t) => t.fields.status === "OPEN" && !hasOpenDecisions(t)
   );
   const chosen =
     openTickets.find((t) => hasConcreteVerify(t)) || openTickets[0] || null;
@@ -196,17 +393,17 @@ function cmdNext(workspaceRoot, flags) {
     return;
   }
   if (!chosen) {
-    console.log("No OPEN tickets in Tickets.md.");
+    console.log("No actionable OPEN tickets in Tickets.md.");
     return;
   }
   console.log(`${chosen.id} (${chosen.fields.priority}) · ${chosen.title}`);
-  console.log(`  outcome:     ${chosen.fields.outcome || "—"}`);
+  console.log(`  goal:        ${getTicketGoal(chosen) || "—"}`);
   console.log(`  constraints: ${chosen.fields.constraints || "—"}`);
   console.log(`  verify:      ${chosen.fields.verify || "—"}`);
   console.log(`  budget:      ${chosen.fields.budget || "—"}`);
 }
 
-function cmdAdd(workspaceRoot, flags) {
+function cmdAdd(workspaceRoot, flags, multi) {
   if (!flags.title || typeof flags.title !== "string") {
     console.error("Error: --title is required.");
     process.exit(1);
@@ -218,19 +415,16 @@ function cmdAdd(workspaceRoot, flags) {
 
   const source = typeof flags.source === "string" ? flags.source.trim() : "manual";
   const verify = typeof flags.verify === "string" ? flags.verify.trim() : "";
-  const hasVerify =
-    verify !== "" &&
-    verify !== "—" &&
-    verify !== "-" &&
-    verify.toLowerCase() !== "none";
+  const hasVerify = isConcreteVerifyValue(verify);
+  const decisions = collectDecisionInputs(flags, multi);
+  const openDecisionExists = decisions.some((d) => d.state === "open");
 
   const status = flags.status
     ? normalizeStatus(flags.status)
-    : hasVerify
+    : hasVerify && !openDecisionExists
     ? "OPEN"
     : "NEEDS_DECISION";
 
-  // Deduplicate if an active ticket already matches the exact non-manual source or title.
   const normTitle = flags.title.trim().toLowerCase();
   const existing = doc.tickets.find((t) => {
     if (t.fields.status === "DONE") return false;
@@ -243,6 +437,7 @@ function cmdAdd(workspaceRoot, flags) {
   if (existing && !flags.force) {
     if (flags.notes) existing.fields.notes = String(flags.notes).trim();
     if (flags.verify) existing.fields.verify = verify;
+    if (flags.goal) existing.fields.goal = String(flags.goal).trim();
     if (flags.outcome) existing.fields.outcome = String(flags.outcome).trim();
     if (flags.constraints) existing.fields.constraints = String(flags.constraints).trim();
     if (flags.budget) existing.fields.budget = String(flags.budget).trim();
@@ -250,6 +445,15 @@ function cmdAdd(workspaceRoot, flags) {
     if (flags.status) existing.fields.status = status;
     if (flags.ref) existing.fields.ref = String(flags.ref).trim();
     if (flags.forbid_paths) existing.fields.forbid_paths = String(flags.forbid_paths).trim();
+    if (flags["derived-from"]) {
+      existing.fields.derived_from = String(flags["derived-from"]).trim().toUpperCase();
+    }
+    if (decisions.length > 0) {
+      existing.decisions = [...(existing.decisions || []), ...decisions];
+      if (hasOpenDecisions(existing) && !flags.status) {
+        existing.fields.status = "NEEDS_DECISION";
+      }
+    }
     saveTicketsFile(filePath, doc);
     if (flags.json) {
       printJson({ action: "updated_existing", ticket: existing, ticketsFile: filePath });
@@ -259,44 +463,71 @@ function cmdAdd(workspaceRoot, flags) {
     return;
   }
 
+  const fields = {
+    status,
+    priority: normalizePriority(flags.priority, "P2"),
+    source,
+  };
+  if (typeof flags["derived-from"] === "string" && flags["derived-from"].trim()) {
+    fields.derived_from = flags["derived-from"].trim().toUpperCase();
+  }
+  if (typeof flags.goal === "string" && flags.goal.trim()) {
+    fields.goal = flags.goal.trim();
+  }
+  if (typeof flags.outcome === "string" && flags.outcome.trim()) {
+    fields.outcome = flags.outcome.trim();
+  }
+  if (!fields.goal && !fields.outcome) {
+    fields.goal = flags.title.trim();
+  }
+  fields.constraints =
+    typeof flags.constraints === "string" && flags.constraints.trim()
+      ? flags.constraints.trim()
+      : "Do not weaken existing tests or touch unrelated files";
+  fields.verify = hasVerify ? verify : "—";
+  fields.budget =
+    typeof flags.budget === "string" && flags.budget.trim()
+      ? flags.budget.trim()
+      : "45 min · diff <= 500 lines";
+  fields.notes =
+    typeof flags.notes === "string" && flags.notes.trim()
+      ? flags.notes.trim()
+      : hasVerify && !openDecisionExists
+      ? "—"
+      : "Needs clear goal/product decision or deterministic verify command before execution.";
+
+  if (typeof flags.ref === "string" && flags.ref.trim()) {
+    fields.ref = flags.ref.trim();
+  }
+  if (typeof flags.forbid_paths === "string" && flags.forbid_paths.trim()) {
+    fields.forbid_paths = flags.forbid_paths.trim();
+  }
+
   const ticket = {
     id: nextTicketId(doc.tickets),
     title: flags.title.trim(),
-    fields: {
-      status,
-      priority: normalizePriority(flags.priority, "P2"),
-      source,
-      outcome:
-        typeof flags.outcome === "string" && flags.outcome.trim()
-          ? flags.outcome.trim()
-          : flags.title.trim(),
-      constraints:
-        typeof flags.constraints === "string" && flags.constraints.trim()
-          ? flags.constraints.trim()
-          : "Do not weaken existing tests or touch unrelated files",
-      verify: hasVerify ? verify : "—",
-      budget:
-        typeof flags.budget === "string" && flags.budget.trim()
-          ? flags.budget.trim()
-          : "45 min · diff <= 500 lines",
-      notes:
-        typeof flags.notes === "string" && flags.notes.trim()
-          ? flags.notes.trim()
-          : hasVerify
-          ? "—"
-          : "Needs deterministic verify command or human decision before execution.",
-    },
+    fields,
+    decisions,
+    logs: [],
     extraLines: [],
   };
-  if (typeof flags.ref === "string" && flags.ref.trim()) {
-    ticket.fields.ref = flags.ref.trim();
-  }
-  if (typeof flags.forbid_paths === "string" && flags.forbid_paths.trim()) {
-    ticket.fields.forbid_paths = flags.forbid_paths.trim();
-  }
 
   doc.tickets.push(ticket);
   saveTicketsFile(filePath, doc);
+
+  if (flags.agent || process.env.TICKET_TRACKER_AGENT) {
+    const identity = resolveAgentIdentity({ agent: flags.agent, label: flags.label });
+    appendEvent(workspaceRoot, config, {
+      type: "add",
+      agent_id: identity.id,
+      agent_label: identity.label,
+      agent_color: identity.color,
+      ticket_id: ticket.id,
+      ticket_title: ticket.title,
+      to_status: ticket.fields.status,
+      summary: `Created ${ticket.id}: ${ticket.title}`,
+    });
+  }
 
   if (flags.json) {
     printJson({ action: "added", ticket, ticketsFile: filePath });
@@ -305,7 +536,7 @@ function cmdAdd(workspaceRoot, flags) {
   }
 }
 
-function cmdUpdate(workspaceRoot, args, flags) {
+function cmdClaim(workspaceRoot, args, flags) {
   const id = (args[0] || "").trim().toUpperCase();
   if (!id) {
     console.error("Error: ticket ID (e.g. T-001) is required.");
@@ -325,6 +556,673 @@ function cmdUpdate(workspaceRoot, args, flags) {
     console.error(`Error: ticket ${id} not found.`);
     process.exit(1);
   }
+
+  if (ticket.fields.status === "DONE" && !flags.force) {
+    const msg = `Ticket ${ticket.id} is already DONE. Reopen first or pass --force.`;
+    if (flags.json) printJson({ ok: false, error: msg, ticketId: ticket.id });
+    else console.error(`Error: ${msg}`);
+    process.exit(1);
+  }
+
+  if (
+    (ticket.fields.status === "NEEDS_DECISION" || hasOpenDecisions(ticket)) &&
+    !flags.force
+  ) {
+    const msg =
+      `Ticket ${ticket.id} requires a product decision before work starts. ` +
+      `Resolve open decisions with \`tickets.mjs decide ${ticket.id} --answer "..."\` first.`;
+    if (flags.json) printJson({ ok: false, error: msg, ticketId: ticket.id });
+    else console.error(`Error: ${msg}`);
+    process.exit(1);
+  }
+
+  const scopePaths = normalizePathList(flags.scope || flags.files || "");
+  const phase = typeof flags.phase === "string" ? flags.phase.trim() : "implementing";
+  const summary =
+    typeof flags.summary === "string" && flags.summary.trim()
+      ? flags.summary.trim()
+      : `Claimed ${ticket.id} (${phase}).`;
+
+  const claimRes = claimAgentTicket(workspaceRoot, config, {
+    agent: flags.agent,
+    label: flags.label,
+    color: flags.color,
+    ticketId: ticket.id,
+    ticketTitle: ticket.title,
+    phase,
+    claimedPaths: scopePaths,
+    summary,
+    force: Boolean(flags.force),
+  });
+
+  if (!claimRes.ok) {
+    const msg = `Ticket ${ticket.id} is already locked by active agent ${claimRes.conflict.id} (phase: ${claimRes.conflict.phase}, heartbeat: ${claimRes.conflict.heartbeat_at}).`;
+    if (flags.json) {
+      printJson({ ok: false, error: msg, conflict: claimRes.conflict, ticketId: ticket.id });
+    } else {
+      console.error(`Error: ${msg}`);
+    }
+    process.exit(1);
+  }
+
+  const prevStatus = ticket.fields.status;
+  ticket.fields.status = "IN_PROGRESS";
+  ticket.fields.owner = formatOwnerField({
+    id: claimRes.agent.id,
+    lockedAt: claimRes.agent.heartbeat_at,
+    phase: claimRes.agent.phase,
+  });
+  ticket.logs = Array.isArray(ticket.logs) ? ticket.logs : [];
+  ticket.logs.push(
+    parseLogLine(
+      formatLogLine({
+        agent: claimRes.agent.id,
+        summary,
+      })
+    )
+  );
+  saveTicketsFile(filePath, doc);
+
+  appendEvent(workspaceRoot, config, {
+    type: "claim",
+    agent_id: claimRes.agent.id,
+    agent_label: claimRes.agent.label,
+    agent_color: claimRes.agent.color,
+    ticket_id: ticket.id,
+    ticket_title: ticket.title,
+    from_status: prevStatus,
+    to_status: "IN_PROGRESS",
+    phase: claimRes.agent.phase,
+    claimed_paths: claimRes.agent.claimed_paths,
+    summary,
+  });
+
+  const payload = {
+    ok: true,
+    action: "claimed",
+    ticket,
+    agent: claimRes.agent,
+    overlaps: claimRes.overlaps,
+    otherActive: claimRes.otherActive,
+    relevantHandovers: claimRes.relevantHandovers,
+    previousStaleOwner: claimRes.previousStaleOwner,
+  };
+
+  if (flags.json) {
+    printJson(payload);
+    return;
+  }
+
+  console.log(`Claimed ${ticket.id} [IN_PROGRESS] as ${claimRes.agent.id} (${claimRes.agent.phase})`);
+  if (claimRes.previousStaleOwner) {
+    console.log(`  took over stale lock from ${claimRes.previousStaleOwner}`);
+  }
+  if (claimRes.overlaps.length > 0) {
+    console.log(
+      `  WARNING path overlap: ${claimRes.overlaps
+        .map((o) => `${o.agents.join(" & ")} on ${o.paths.join(", ")}`)
+        .join("; ")}`
+    );
+  }
+  if (claimRes.otherActive.length > 0) {
+    console.log(
+      `  Other active agents: ${claimRes.otherActive
+        .map((a) => `${a.id} -> ${a.ticket_id} [${a.phase}]`)
+        .join(" | ")}`
+    );
+  }
+}
+
+function cmdRelease(workspaceRoot, args, flags) {
+  const id = (args[0] || "").trim().toUpperCase();
+  if (!id) {
+    console.error("Error: ticket ID (e.g. T-001) is required.");
+    process.exit(1);
+  }
+
+  const config = loadConfig(workspaceRoot);
+  const filePath = getTicketsFilePath(workspaceRoot, config);
+  const { exists, doc } = loadTicketsFile(filePath);
+  if (!exists) {
+    console.error(`Error: ${filePath} does not exist.`);
+    process.exit(1);
+  }
+
+  const ticket = doc.tickets.find((t) => t.id.toUpperCase() === id);
+  if (!ticket) {
+    console.error(`Error: ticket ${id} not found.`);
+    process.exit(1);
+  }
+
+  const nextStatus = normalizeStatus(flags.status || "OPEN", "OPEN");
+  if (nextStatus === "DONE") {
+    console.error(
+      `Error: Use \`tickets.mjs complete ${ticket.id}\` to mark a ticket DONE.`
+    );
+    process.exit(1);
+  }
+
+  const prevStatus = ticket.fields.status;
+  const parsedOwner = parseOwnerField(ticket.fields.owner);
+  const identity = resolveAgentIdentity({
+    agent: flags.agent || parsedOwner?.id,
+    label: flags.label,
+    color: flags.color,
+  });
+
+  const summary =
+    typeof flags.summary === "string" && flags.summary.trim()
+      ? flags.summary.trim()
+      : typeof flags.notes === "string" && flags.notes.trim()
+      ? flags.notes.trim()
+      : `Released ${ticket.id} -> ${nextStatus}.`;
+
+  let derivedResult = null;
+  if (typeof flags.painpoint === "string" && flags.painpoint.trim()) {
+    derivedResult = derivePainpoint({
+      workspaceRoot,
+      config,
+      doc,
+      parentTicketId: ticket.id,
+      identity,
+      painpoint: flags.painpoint,
+      painpointTitle: flags["painpoint-title"],
+      painpointVerify: flags["painpoint-verify"],
+      painpointPriority: flags["painpoint-priority"],
+      deriveDecision: Boolean(flags["derive-decision"]),
+    });
+  }
+
+  ticket.fields.status = nextStatus;
+  delete ticket.fields.owner;
+  if (typeof flags.notes === "string" && flags.notes.trim()) {
+    ticket.fields.notes = flags.notes.trim();
+  }
+  ticket.logs = Array.isArray(ticket.logs) ? ticket.logs : [];
+  ticket.logs.push(
+    parseLogLine(
+      formatLogLine({
+        agent: identity.id,
+        summary,
+        painpoint: typeof flags.painpoint === "string" ? flags.painpoint : "",
+        derived: derivedResult?.ticket?.id || "",
+        inboxId: derivedResult?.item?.id || "",
+      })
+    )
+  );
+  saveTicketsFile(filePath, doc);
+
+  const relRes = releaseAgentTicket(workspaceRoot, config, {
+    agent: identity.id,
+    label: identity.label,
+    color: identity.color,
+    ticketId: ticket.id,
+    ticketTitle: ticket.title,
+    outcomeStatus: nextStatus,
+    summary,
+    touchedFiles: normalizePathList(flags.files || ""),
+  });
+
+  appendEvent(workspaceRoot, config, {
+    type: nextStatus === "PARKED" ? "park" : "release",
+    agent_id: relRes.identity.id,
+    agent_label: relRes.identity.label,
+    agent_color: relRes.identity.color,
+    ticket_id: ticket.id,
+    ticket_title: ticket.title,
+    from_status: prevStatus,
+    to_status: nextStatus,
+    summary,
+    painpoint: typeof flags.painpoint === "string" ? flags.painpoint.trim() : undefined,
+  });
+
+  const payload = {
+    ok: true,
+    action: "released",
+    ticket,
+    handover: relRes.handover,
+    derived: derivedResult,
+  };
+  if (flags.json) printJson(payload);
+  else console.log(`Released ${ticket.id} [${nextStatus}] by ${relRes.identity.id}`);
+}
+
+function cmdLog(workspaceRoot, args, flags) {
+  const id = (args[0] || "").trim().toUpperCase();
+  if (!id) {
+    console.error("Error: ticket ID (e.g. T-001) is required.");
+    process.exit(1);
+  }
+
+  const summary =
+    typeof flags.summary === "string" ? flags.summary.trim() : "";
+  const painpoint =
+    typeof flags.painpoint === "string" ? flags.painpoint.trim() : "";
+  if (!summary && !painpoint) {
+    console.error("Error: --summary (1-2 sentences) or --painpoint is required.");
+    process.exit(1);
+  }
+
+  const config = loadConfig(workspaceRoot);
+  const filePath = getTicketsFilePath(workspaceRoot, config);
+  const { exists, doc } = loadTicketsFile(filePath);
+  if (!exists) {
+    console.error(`Error: ${filePath} does not exist.`);
+    process.exit(1);
+  }
+
+  const ticket = doc.tickets.find((t) => t.id.toUpperCase() === id);
+  if (!ticket) {
+    console.error(`Error: ticket ${id} not found.`);
+    process.exit(1);
+  }
+
+  const parsedOwner = parseOwnerField(ticket.fields.owner);
+  const identity = resolveAgentIdentity({
+    agent: flags.agent || parsedOwner?.id,
+    label: flags.label,
+    color: flags.color,
+  });
+  const phase =
+    typeof flags.phase === "string" && flags.phase.trim()
+      ? flags.phase.trim()
+      : parsedOwner?.phase || "implementing";
+  const touchedFiles = normalizePathList(flags.files || flags.scope || "");
+  const effectiveSummary = summary || `Logged painpoint on ${ticket.id}.`;
+
+  let derivedResult = null;
+  if (painpoint) {
+    derivedResult = derivePainpoint({
+      workspaceRoot,
+      config,
+      doc,
+      parentTicketId: ticket.id,
+      identity,
+      painpoint,
+      painpointTitle: flags["painpoint-title"],
+      painpointVerify: flags["painpoint-verify"],
+      painpointPriority: flags["painpoint-priority"],
+      deriveDecision: Boolean(flags["derive-decision"]),
+    });
+  }
+
+  const agentEntry = heartbeatAgent(workspaceRoot, config, {
+    agent: identity.id,
+    label: identity.label,
+    color: identity.color,
+    ticketId: ticket.id,
+    ticketTitle: ticket.title,
+    phase,
+    summary: effectiveSummary,
+    touchedFiles,
+  });
+
+  if (ticket.fields.status === "IN_PROGRESS") {
+    ticket.fields.owner = formatOwnerField({
+      id: agentEntry.id,
+      lockedAt: agentEntry.heartbeat_at,
+      phase: agentEntry.phase,
+    });
+  }
+
+  const formattedLine = formatLogLine({
+    agent: agentEntry.id,
+    summary: effectiveSummary,
+    painpoint,
+    derived: derivedResult?.ticket?.id || "",
+    inboxId: derivedResult?.item?.id || "",
+  });
+  const parsedLog = parseLogLine(formattedLine);
+  ticket.logs = Array.isArray(ticket.logs) ? ticket.logs : [];
+  ticket.logs.push(parsedLog);
+  saveTicketsFile(filePath, doc);
+
+  appendEvent(workspaceRoot, config, {
+    type: painpoint ? "painpoint" : "log",
+    agent_id: agentEntry.id,
+    agent_label: agentEntry.label,
+    agent_color: agentEntry.color,
+    ticket_id: ticket.id,
+    ticket_title: ticket.title,
+    phase: agentEntry.phase,
+    summary: effectiveSummary,
+    painpoint: painpoint || undefined,
+    derived_ticket_id: derivedResult?.ticket?.id || undefined,
+    inbox_id: derivedResult?.item?.id || undefined,
+  });
+
+  const payload = {
+    ok: true,
+    action: "logged",
+    ticketId: ticket.id,
+    log: parsedLog,
+    agent: agentEntry,
+    derived: derivedResult,
+  };
+
+  if (flags.json) {
+    printJson(payload);
+    return;
+  }
+
+  console.log(`Logged on ${ticket.id} (${agentEntry.id}): ${effectiveSummary}`);
+  if (derivedResult?.ticket) {
+    console.log(
+      `  derived ticket: ${derivedResult.ticket.id} [${derivedResult.ticket.fields.status}] · ${derivedResult.ticket.title}`
+    );
+  } else if (derivedResult?.item) {
+    console.log(
+      `  painpoint inbox: ${derivedResult.item.id} [pending] · ${derivedResult.item.title}`
+    );
+  }
+}
+
+function cmdAgents(workspaceRoot, flags) {
+  const config = loadConfig(workspaceRoot);
+  const timeoutMin = config.agentLockTimeoutMin ?? 30;
+  let pruned = [];
+  if (flags.prune) {
+    pruned = pruneStaleAgents(workspaceRoot, config);
+  }
+
+  const registry = loadAgentsRegistry(workspaceRoot, config);
+  const active = registry.agents
+    .filter((a) => a.status !== "idle")
+    .map((a) => ({ ...a, stale: isAgentStale(a, timeoutMin) }));
+  const overlaps = computePathOverlaps(registry.agents, timeoutMin);
+
+  const payload = {
+    workspace: workspaceRoot,
+    active,
+    idle: registry.agents.filter((a) => a.status === "idle"),
+    overlaps,
+    recentHandovers: registry.recent_handovers.slice(0, 10),
+    pruned,
+  };
+
+  if (flags.json) {
+    printJson(payload);
+    return;
+  }
+
+  if (active.length === 0) {
+    console.log("No active agents.");
+  } else {
+    console.log("Active agents:");
+    for (const a of active) {
+      const staleTag = a.stale ? " [STALE]" : "";
+      const scope = a.claimed_paths?.length ? ` · paths: ${a.claimed_paths.join(", ")}` : "";
+      console.log(
+        `  ${a.id}${staleTag} -> ${a.ticket_id || "—"} [${a.phase}]${scope}`
+      );
+      if (a.last_log) console.log(`    last: ${a.last_log}`);
+    }
+  }
+  if (overlaps.length > 0) {
+    console.log("Path overlaps:");
+    for (const o of overlaps) {
+      console.log(`  WARNING ${o.agents.join(" & ")} overlap on: ${o.paths.join(", ")}`);
+    }
+  }
+  if (payload.recentHandovers.length > 0) {
+    console.log("Recent handovers:");
+    for (const h of payload.recentHandovers.slice(0, 5)) {
+      console.log(
+        `  ${h.agent_id} finished ${h.ticket_id} [${h.outcome_status}] — ${h.summary}`
+      );
+    }
+  }
+}
+
+function cmdInbox(workspaceRoot, args, flags) {
+  const sub = (args[0] || "list").toLowerCase();
+  const config = loadConfig(workspaceRoot);
+  const filePath = getTicketsFilePath(workspaceRoot, config);
+
+  if (sub === "list") {
+    const inbox = loadInbox(workspaceRoot, config);
+    const items = flags.all
+      ? inbox.items
+      : inbox.items.filter((it) => it.status === "pending");
+    if (flags.json) {
+      printJson({ workspace: workspaceRoot, items });
+      return;
+    }
+    if (items.length === 0) {
+      console.log("Painpoint inbox is empty.");
+      return;
+    }
+    for (const it of items) {
+      console.log(
+        `${it.id} [${it.status}] (from ${it.ticket_id || "session"} by ${it.agent_id}) ${it.title}`
+      );
+      console.log(`    painpoint: ${it.painpoint}`);
+    }
+    return;
+  }
+
+  if (sub === "approve") {
+    const ppId = (args[1] || "").trim().toUpperCase();
+    if (!ppId) {
+      console.error("Error: inbox item ID (e.g. PP-001) is required.");
+      process.exit(1);
+    }
+    const inbox = loadInbox(workspaceRoot, config);
+    const item = inbox.items.find((it) => String(it.id).toUpperCase() === ppId);
+    if (!item) {
+      console.error(`Error: inbox item ${ppId} not found.`);
+      process.exit(1);
+    }
+
+    const { doc } = loadTicketsFile(filePath);
+    const verify =
+      typeof flags.verify === "string" && flags.verify.trim()
+        ? flags.verify.trim()
+        : item.suggested_verify || "";
+    const hasVerify = isConcreteVerifyValue(verify);
+    const status = flags.status
+      ? normalizeStatus(flags.status)
+      : hasVerify
+      ? "OPEN"
+      : "NEEDS_DECISION";
+
+    const ticket = {
+      id: nextTicketId(doc.tickets),
+      title:
+        typeof flags.title === "string" && flags.title.trim()
+          ? flags.title.trim()
+          : item.title,
+      fields: {
+        status,
+        priority: normalizePriority(flags.priority, item.suggested_priority || "P2"),
+        source: `painpoint:${item.ticket_id || "session"}:${item.id.toLowerCase()}`,
+        ...(item.ticket_id ? { derived_from: item.ticket_id } : {}),
+        goal:
+          typeof flags.goal === "string" && flags.goal.trim()
+            ? flags.goal.trim()
+            : `Resolve painpoint surfaced during ${item.ticket_id || "work"}: ${item.painpoint}`,
+        constraints: "Do not weaken existing tests or touch unrelated files",
+        verify: hasVerify ? verify : "—",
+        budget: "45 min · diff <= 400 lines",
+        notes: `Promoted from painpoint inbox ${item.id} (logged by ${item.agent_id}).`,
+      },
+      decisions: hasVerify
+        ? []
+        : [parseDecisionLine(`[open?] Clarify target state & verify command for: ${item.painpoint}`)],
+      logs: [],
+      extraLines: [],
+    };
+    doc.tickets.push(ticket);
+    saveTicketsFile(filePath, doc);
+
+    const updatedItem = updateInboxItem(workspaceRoot, config, item.id, {
+      status: "promoted",
+      promoted_ticket_id: ticket.id,
+    });
+
+    appendEvent(workspaceRoot, config, {
+      type: "inbox_approve",
+      agent_id: "user",
+      agent_label: "User",
+      agent_color: "#0f172a",
+      ticket_id: ticket.id,
+      ticket_title: ticket.title,
+      inbox_id: item.id,
+      to_status: ticket.fields.status,
+      summary: `Promoted ${item.id} -> ${ticket.id} [${ticket.fields.status}]`,
+    });
+
+    if (flags.json) {
+      printJson({ ok: true, action: "approved", item: updatedItem, ticket });
+    } else {
+      console.log(`Promoted ${item.id} -> ${ticket.id} [${ticket.fields.status}] · ${ticket.title}`);
+    }
+    return;
+  }
+
+  if (sub === "dismiss") {
+    const ppId = (args[1] || "").trim().toUpperCase();
+    if (!ppId) {
+      console.error("Error: inbox item ID (e.g. PP-001) is required.");
+      process.exit(1);
+    }
+    const updatedItem = updateInboxItem(workspaceRoot, config, ppId, {
+      status: "dismissed",
+      dismiss_reason: typeof flags.reason === "string" ? flags.reason.trim() : "",
+    });
+    if (!updatedItem) {
+      console.error(`Error: inbox item ${ppId} not found.`);
+      process.exit(1);
+    }
+    appendEvent(workspaceRoot, config, {
+      type: "inbox_dismiss",
+      agent_id: "user",
+      agent_label: "User",
+      agent_color: "#0f172a",
+      inbox_id: updatedItem.id,
+      summary: `Dismissed painpoint ${updatedItem.id}`,
+    });
+    if (flags.json) printJson({ ok: true, action: "dismissed", item: updatedItem });
+    else console.log(`Dismissed ${updatedItem.id}`);
+    return;
+  }
+
+  console.error(`Unknown inbox subcommand: ${sub}. Use list | approve | dismiss.`);
+  process.exit(1);
+}
+
+function cmdDecide(workspaceRoot, args, flags) {
+  const id = (args[0] || "").trim().toUpperCase();
+  if (!id) {
+    console.error("Error: ticket ID (e.g. T-001) is required.");
+    process.exit(1);
+  }
+  const answer = typeof flags.answer === "string" ? flags.answer.trim() : "";
+  if (!answer) {
+    console.error("Error: --answer is required.");
+    process.exit(1);
+  }
+
+  const config = loadConfig(workspaceRoot);
+  const filePath = getTicketsFilePath(workspaceRoot, config);
+  const { exists, doc } = loadTicketsFile(filePath);
+  if (!exists) {
+    console.error(`Error: ${filePath} does not exist.`);
+    process.exit(1);
+  }
+
+  const ticket = doc.tickets.find((t) => t.id.toUpperCase() === id);
+  if (!ticket) {
+    console.error(`Error: ticket ${id} not found.`);
+    process.exit(1);
+  }
+
+  ticket.decisions = Array.isArray(ticket.decisions) ? ticket.decisions : [];
+  const questionFilter =
+    typeof flags.question === "string" ? flags.question.trim().toLowerCase() : "";
+
+  let target = null;
+  if (questionFilter) {
+    target = ticket.decisions.find(
+      (d) =>
+        d.state === "open" && d.question.toLowerCase().includes(questionFilter)
+    );
+  } else {
+    target = ticket.decisions.find((d) => d.state === "open");
+  }
+
+  if (target) {
+    target.state = "resolved";
+    target.answer = answer;
+  } else {
+    ticket.decisions.push({
+      state: "resolved",
+      question: questionFilter || "Product decision",
+      answer,
+      raw: "",
+    });
+  }
+
+  if (typeof flags.verify === "string" && flags.verify.trim()) {
+    ticket.fields.verify = flags.verify.trim();
+  }
+  if (typeof flags.goal === "string" && flags.goal.trim()) {
+    ticket.fields.goal = flags.goal.trim();
+  }
+
+  const prevStatus = ticket.fields.status;
+  if (
+    ticket.fields.status === "NEEDS_DECISION" &&
+    !hasOpenDecisions(ticket) &&
+    hasConcreteVerify(ticket) &&
+    !flags["keep-status"]
+  ) {
+    ticket.fields.status = "OPEN";
+  }
+
+  saveTicketsFile(filePath, doc);
+
+  appendEvent(workspaceRoot, config, {
+    type: "decision_resolved",
+    agent_id: "user",
+    agent_label: "User",
+    agent_color: "#0f172a",
+    ticket_id: ticket.id,
+    ticket_title: ticket.title,
+    from_status: prevStatus,
+    to_status: ticket.fields.status,
+    summary: `Decision recorded on ${ticket.id}: ${answer}`,
+  });
+
+  if (flags.json) {
+    printJson({ ok: true, action: "decided", ticket });
+  } else {
+    console.log(`Recorded decision on ${ticket.id} [${ticket.fields.status}]`);
+  }
+}
+
+function cmdUpdate(workspaceRoot, args, flags, multi) {
+  const id = (args[0] || "").trim().toUpperCase();
+  if (!id) {
+    console.error("Error: ticket ID (e.g. T-001) is required.");
+    process.exit(1);
+  }
+
+  const config = loadConfig(workspaceRoot);
+  const filePath = getTicketsFilePath(workspaceRoot, config);
+  const { exists, doc } = loadTicketsFile(filePath);
+  if (!exists) {
+    console.error(`Error: ${filePath} does not exist.`);
+    process.exit(1);
+  }
+
+  const ticket = doc.tickets.find((t) => t.id.toUpperCase() === id);
+  if (!ticket) {
+    console.error(`Error: ticket ${id} not found.`);
+    process.exit(1);
+  }
+
+  const prevStatus = ticket.fields.status;
 
   if (typeof flags.title === "string" && flags.title.trim()) {
     ticket.title = flags.title.trim();
@@ -360,6 +1258,7 @@ function cmdUpdate(workspaceRoot, args, flags) {
     ticket.fields.priority = normalizePriority(flags.priority, ticket.fields.priority);
   }
   for (const key of [
+    "goal",
     "outcome",
     "constraints",
     "forbid_paths",
@@ -368,13 +1267,57 @@ function cmdUpdate(workspaceRoot, args, flags) {
     "notes",
     "ref",
     "source",
+    "derived_from",
   ]) {
     if (typeof flags[key] === "string") {
       ticket.fields[key] = flags[key].trim();
     }
   }
 
+  const newDecisions = collectDecisionInputs(flags, multi);
+  if (newDecisions.length > 0) {
+    ticket.decisions = [...(ticket.decisions || []), ...newDecisions];
+    if (hasOpenDecisions(ticket) && !flags.status) {
+      ticket.fields.status = "NEEDS_DECISION";
+    }
+  }
+
+  // If moving out of IN_PROGRESS, cleanly release any owner lock in Tickets.md and agents.json.
+  if (prevStatus === "IN_PROGRESS" && ticket.fields.status !== "IN_PROGRESS") {
+    const parsedOwner = parseOwnerField(ticket.fields.owner);
+    delete ticket.fields.owner;
+    if (parsedOwner || flags.agent) {
+      releaseAgentTicket(workspaceRoot, config, {
+        agent: flags.agent || parsedOwner?.id,
+        ticketId: ticket.id,
+        ticketTitle: ticket.title,
+        outcomeStatus: ticket.fields.status,
+        summary:
+          typeof flags.notes === "string" && flags.notes.trim()
+            ? flags.notes.trim()
+            : `Updated ${ticket.id} -> ${ticket.fields.status}`,
+      });
+    }
+  }
+
   saveTicketsFile(filePath, doc);
+
+  if (prevStatus !== ticket.fields.status && (flags.agent || ticket.fields.owner)) {
+    const parsedOwner = parseOwnerField(ticket.fields.owner);
+    const identity = resolveAgentIdentity({ agent: flags.agent || parsedOwner?.id });
+    appendEvent(workspaceRoot, config, {
+      type: "status_change",
+      agent_id: identity.id,
+      agent_label: identity.label,
+      agent_color: identity.color,
+      ticket_id: ticket.id,
+      ticket_title: ticket.title,
+      from_status: prevStatus,
+      to_status: ticket.fields.status,
+      summary: `Moved ${ticket.id}: ${prevStatus} -> ${ticket.fields.status}`,
+    });
+  }
+
   if (flags.json) {
     printJson({ action: "updated", ticket, ticketsFile: filePath });
   } else {
@@ -535,8 +1478,34 @@ function cmdComplete(workspaceRoot, args, flags) {
     reviewVerdict,
   });
 
+  const prevStatus = ticket.fields.status;
+  const parsedOwner = parseOwnerField(ticket.fields.owner);
+  const hasAgentContext = Boolean(flags.agent || parsedOwner?.id || process.env.TICKET_TRACKER_AGENT);
+  const identity = resolveAgentIdentity({
+    agent: flags.agent || parsedOwner?.id,
+    label: flags.label,
+    color: flags.color,
+  });
+
+  let derivedResult = null;
+  if (typeof flags.painpoint === "string" && flags.painpoint.trim()) {
+    derivedResult = derivePainpoint({
+      workspaceRoot,
+      config,
+      doc,
+      parentTicketId: ticket.id,
+      identity,
+      painpoint: flags.painpoint,
+      painpointTitle: flags["painpoint-title"],
+      painpointVerify: flags["painpoint-verify"],
+      painpointPriority: flags["painpoint-priority"],
+      deriveDecision: Boolean(flags["derive-decision"]),
+    });
+  }
+
   ticket.fields.status = "DONE";
   ticket.fields.proof = proof;
+  delete ticket.fields.owner;
   if (typeof flags.ref === "string" && flags.ref.trim()) {
     ticket.fields.ref = flags.ref.trim();
   }
@@ -547,7 +1516,52 @@ function cmdComplete(workspaceRoot, args, flags) {
     ticket.fields.notes = flags.notes.trim();
   }
 
+  const completionSummary =
+    typeof flags.notes === "string" && flags.notes.trim()
+      ? flags.notes.trim()
+      : `Verified (${(verifyRes.durationMs / 1000).toFixed(1)}s) and completed ${ticket.id}.`;
+
+  if (hasAgentContext || (ticket.logs && ticket.logs.length > 0) || flags.painpoint) {
+    ticket.logs = Array.isArray(ticket.logs) ? ticket.logs : [];
+    ticket.logs.push(
+      parseLogLine(
+        formatLogLine({
+          agent: identity.id,
+          summary: completionSummary,
+          painpoint: typeof flags.painpoint === "string" ? flags.painpoint : "",
+          derived: derivedResult?.ticket?.id || "",
+          inboxId: derivedResult?.item?.id || "",
+        })
+      )
+    );
+  }
+
   saveTicketsFile(filePath, doc);
+
+  if (hasAgentContext) {
+    releaseAgentTicket(workspaceRoot, config, {
+      agent: identity.id,
+      label: identity.label,
+      color: identity.color,
+      ticketId: ticket.id,
+      ticketTitle: ticket.title,
+      outcomeStatus: "DONE",
+      summary: completionSummary,
+      touchedFiles: diff.isGitRepo ? diff.touchedFiles : [],
+    });
+    appendEvent(workspaceRoot, config, {
+      type: "complete",
+      agent_id: identity.id,
+      agent_label: identity.label,
+      agent_color: identity.color,
+      ticket_id: ticket.id,
+      ticket_title: ticket.title,
+      from_status: prevStatus,
+      to_status: "DONE",
+      duration_ms: verifyRes.durationMs,
+      summary: completionSummary,
+    });
+  }
 
   const payload = {
     ok: true,
@@ -568,6 +1582,7 @@ function cmdComplete(workspaceRoot, args, flags) {
         }
       : null,
     yanluoChecked,
+    derived: derivedResult,
   };
 
   if (flags.json) {
@@ -707,13 +1722,15 @@ function cmdSyncYanluo(workspaceRoot, flags) {
           status: "OPEN",
           priority,
           source: syncKey,
-          outcome: `Resolve ${blame} for ${f.title || f.scenario_id}${route} so Yanluo passes`,
+          goal: `Resolve ${blame} for ${f.title || f.scenario_id}${route} so Yanluo passes`,
           constraints:
             "Do not weaken Yanluo @case/@http/@ui.action/@state/@story/@cleanup contracts or suppress assertions",
           verify: verifyCmd,
           budget: "45 min · diff <= 500 lines",
           notes: checksText,
         },
+        decisions: [],
+        logs: [],
         extraLines: [],
       };
       if (refParts.length > 0) {
@@ -753,7 +1770,7 @@ function cmdSyncYanluo(workspaceRoot, flags) {
           status: "OPEN",
           priority: sev === "high" ? "P2" : "P3",
           source: syncKey,
-          outcome: `Close coverage gap (${category}) for ${target} in domain ${g.domain} with a co-located Yanluo contract`,
+          goal: `Close coverage gap (${category}) for ${target} in domain ${g.domain} with a co-located Yanluo contract`,
           constraints:
             "Co-locate contracts in source files; do not alter existing passing contracts",
           verify: verifyCmd,
@@ -761,6 +1778,8 @@ function cmdSyncYanluo(workspaceRoot, flags) {
           ref: g.path ? `file: ${g.path} · domain: ${g.domain}` : `domain: ${g.domain}`,
           notes: `Imported from yanluo map --json --with-status (priority: ${g.priority})`,
         },
+        decisions: [],
+        logs: [],
         extraLines: [],
       };
       doc.tickets.push(ticket);
@@ -768,7 +1787,6 @@ function cmdSyncYanluo(workspaceRoot, flags) {
     }
   }
 
-  // Detect previously tracked Yanluo failure tickets that now pass
   for (const t of doc.tickets) {
     const src = t.fields.source || "";
     if (
@@ -791,6 +1809,7 @@ function cmdSyncYanluo(workspaceRoot, flags) {
       (verifiedByLiveCheck || (verifiedByLastRun && lastRun.passed))
     ) {
       t.fields.status = "DONE";
+      delete t.fields.owner;
       t.fields.proof = formatProofStamp({
         source: "tickets.mjs:sync-yanluo",
         exitCode: 0,
@@ -843,20 +1862,34 @@ Commands:
   status [--cwd <dir>] [--json]
   list [--cwd <dir>] [--status OPEN,PARKED,...] [--json]
   next [--cwd <dir>] [--json]
-  add --title <text> [--outcome <text>] [--constraints <text>] [--forbid_paths <paths>]
-      [--verify <cmd>] [--budget <text>] [--priority P0..P3] [--status <status>]
-      [--source <src>] [--notes <text>] [--ref <text>] [--cwd <dir>] [--json]
-  update <T-NNN> [--status <status>] [--priority P0..P3] [--notes <text>]
+  add --title <text> [--goal <text>] [--outcome <text>] [--decisions <q1 ;; q2>]
+      [--constraints <text>] [--forbid_paths <paths>] [--verify <cmd>] [--budget <text>]
+      [--priority P0..P3] [--status <status>] [--source <src>] [--derived-from <T-NNN>]
+      [--notes <text>] [--ref <text>] [--cwd <dir>] [--json]
+  claim <T-NNN> --agent <id> [--label <name>] [--phase <phase>] [--scope <paths>]
+      [--summary <text>] [--force] [--cwd <dir>] [--json]
+  log <T-NNN> --agent <id> --summary <1-2 sentences> [--phase <phase>] [--files <paths>]
+      [--painpoint <text>] [--painpoint-verify <cmd>] [--painpoint-title <text>]
+      [--painpoint-priority P0..P3] [--derive-decision] [--cwd <dir>] [--json]
+  release <T-NNN> [--agent <id>] [--status OPEN|PARKED|NEEDS_DECISION] [--summary <text>]
+      [--painpoint <text>] [--notes <text>] [--files <paths>] [--cwd <dir>] [--json]
+  decide <T-NNN> --answer <text> [--question <substr>] [--verify <cmd>] [--goal <text>]
+      [--keep-status] [--cwd <dir>] [--json]
+  agents [--prune] [--cwd <dir>] [--json]
+  inbox [list|approve <PP-NNN>|dismiss <PP-NNN>] [--verify <cmd>] [--status <status>]
+      [--priority P0..P3] [--title <text>] [--goal <text>] [--all] [--cwd <dir>] [--json]
+  update <T-NNN> [--status <status>] [--priority P0..P3] [--notes <text>] [--goal <text>]
       [--verify <cmd>] [--outcome <text>] [--constraints <text>] [--forbid_paths <paths>]
       [--ref <text>] [--force-done] [--cwd <dir>] [--json]
-  complete <T-NNN> [--notes <text>] [--ref <text>] [--review-verdict PASS]
-      [--timeout <sec>] [--skip-diff-budget] [--allow-test-changes]
-      [--skip-constraints] [--skip-yanluo] [--cwd <dir>] [--json]
+  complete <T-NNN> [--agent <id>] [--notes <text>] [--ref <text>] [--review-verdict PASS]
+      [--painpoint <text>] [--painpoint-verify <cmd>] [--timeout <sec>]
+      [--skip-diff-budget] [--allow-test-changes] [--skip-constraints] [--skip-yanluo]
+      [--cwd <dir>] [--json]
   sync-yanluo [--cwd <dir>] [--include-gaps] [--resolve-passing] [--dry-run] [--json]
 `);
 }
 
-const { command, args, flags } = parseArgs(process.argv.slice(2));
+const { command, args, flags, multi } = parseArgs(process.argv.slice(2));
 const workspaceRoot = getWorkspace(flags);
 
 switch (command) {
@@ -870,10 +1903,28 @@ switch (command) {
     cmdNext(workspaceRoot, flags);
     break;
   case "add":
-    cmdAdd(workspaceRoot, flags);
+    cmdAdd(workspaceRoot, flags, multi);
+    break;
+  case "claim":
+    cmdClaim(workspaceRoot, args, flags);
+    break;
+  case "release":
+    cmdRelease(workspaceRoot, args, flags);
+    break;
+  case "log":
+    cmdLog(workspaceRoot, args, flags);
+    break;
+  case "decide":
+    cmdDecide(workspaceRoot, args, flags);
+    break;
+  case "agents":
+    cmdAgents(workspaceRoot, flags);
+    break;
+  case "inbox":
+    cmdInbox(workspaceRoot, args, flags);
     break;
   case "update":
-    cmdUpdate(workspaceRoot, args, flags);
+    cmdUpdate(workspaceRoot, args, flags, multi);
     break;
   case "complete":
     cmdComplete(workspaceRoot, args, flags);

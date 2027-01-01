@@ -127,7 +127,8 @@ function isIgnoredForDiffMetrics(filePath, ticketsFileName) {
   return (
     norm === normTickets ||
     norm.endsWith(`/${normTickets}`) ||
-    norm.startsWith(".yanluo/")
+    norm.startsWith(".yanluo/") ||
+    norm.startsWith(".tickets/")
   );
 }
 

@@ -1,31 +1,37 @@
 # Ticket Tracker — Cross-Project Working Rules
 
-Maintain a project-local `Tickets.md` in the active repository root (never inside temporary or `.gemini` scratch directories) whenever real project work produces follow-up tasks, bugs, deferred scope, or blockers.
+Maintain a project-local `Tickets.md` in the active repository root (never inside temporary or `.gemini` scratch directories) whenever real project work produces follow-up tasks, bugs, deferred scope, or blockers. Runtime coordination state (active agents, locks, live events, and painpoint inbox) lives in git-ignored `.tickets/`.
 
 ## Ticket Format (`Tickets.md`)
 
-Every ticket uses an incrementing `T-NNN` ID and four verification edges:
+Every ticket uses an incrementing `T-NNN` ID, a clear **goal (Zielbild)**, explicit product decisions, four verification edges, and a concise worklog:
 
 ```markdown
 ## T-001 · Short imperative title
 - **status:** OPEN | IN_PROGRESS | PARKED | NEEDS_DECISION | DONE
 - **priority:** P0 | P1 | P2 | P3
-- **source:** manual | session | yanluo:<engine>:<scenario_id>
-- **outcome:** Concrete end state (not an activity)
+- **source:** manual | session | painpoint:<T-NNN>:<slug> | yanluo:<engine>:<scenario_id>
+- **owner:** agent-id (locked: 2027-01-01T21:15Z · phase: implementing)
+- **derived_from:** T-000
+- **goal:** Concrete target state & product/technical intent (Zielbild)
+- **decisions:**
+  - [resolved] Clarified question -> Chosen product decision
+  - [open?] Unresolved product decision requiring user input
 - **constraints:** Forbidden paths, patterns, or non-goals
+- **forbid_paths:** migrations/, examples/
 - **verify:** One deterministic shell command that exits 0 only when done
 - **budget:** Time and diff size cap (e.g. 45 min · diff <= 500 lines)
-- **notes:** Open questions, repro context, or completion summary
+- **notes:** Repro context or completion summary
+- **log:**
+  - `2027-01-01T21:15Z` · `agent-id` · 1-2 short sentences of progress. · **painpoint:** Friction noticed. → **derived:** `T-002`
 ```
 
 ## Working Rules
 
-1. **Capture open items automatically:** When you discover bugs, deferred refactors, edge cases, or unanswered decisions while working on a project, record them in `Tickets.md` before finishing instead of leaving them only in chat prose.
-2. **Require a verify edge:** If a task has no deterministic `verify` command or depends on a product decision, set its status to `NEEDS_DECISION` and write the exact question under `notes`.
-3. **Close tickets deterministically, never by hand:** Set a ticket to `IN_PROGRESS` while working on it. Close it ONLY via `/tickets-work` / `scripts/tickets.mjs complete <ID>`, which executes `verify` in code, enforces `budget` diff limits, forbidden paths, and test integrity, and stamps `- **proof:** verified_by=tickets.mjs:complete ...`. For `P0`/`P1` tickets or large diffs, run a fresh reviewer subagent on `git diff` before completing.
-4. **Park honestly when blocked:** If blocked or out of budget, mark the ticket `PARKED` with what was tried and what a human must decide — never weaken tests, skip checks, or suppress assertions to force green.
-5. **Keep `Tickets.md` deduplicated:** Before adding a ticket, check existing active entries and update an existing match instead of duplicating it.
-6. **Optional Yanluo integration:** When the active workspace contains `yanluo.config.json`, `yanluo.snapshot.json`, or `.yanluo/logs/failures.md`:
-   - Read `.yanluo/codebase-map.md` (or injected `AGENTS.md` map) and `.yanluo/logs/failures.md` before changing verified flows.
-   - Never weaken co-located Yanluo contracts (`@case`, `@http`, `@ui.action`, `@state`, `@story`, `@cleanup`); treat `SNAPSHOT_DRIFT` as a real review gate.
-   - Use `/tickets-sync-yanluo` to mirror Yanluo failures into `Tickets.md` with exact blame layers and repro commands.
+1. **Goal & product decisions belong to the user:** Every open ticket must have a clear `goal` (Zielbild). All product decisions belong to the user unless unambiguously derivable from existing specs/code. If a product decision or deterministic `verify` command is missing, record `[open?]` under `decisions`, set status to `NEEDS_DECISION`, and ask the user instead of guessing.
+2. **Coordinate across active agents before editing:** Check active agents and recent handovers (`scripts/tickets.mjs agents`) before starting work so parallel agents know who is modifying which paths and what another agent recently built.
+3. **Lock while working, log concisely, derive painpoints:** Start work by locking the ticket via `scripts/tickets.mjs claim <ID> --agent <id> --scope "<paths>"`. Log meaningful milestones in 1–2 short sentences via `scripts/tickets.mjs log <ID> --summary "..." [--painpoint "..." --painpoint-verify "..."]`. Technical painpoints with a concrete verify command auto-create a linked `OPEN` follow-up ticket; ambiguous/product painpoints go into `.tickets/inbox.json` for user approval.
+4. **Close deterministically, never by hand:** Close tickets ONLY via `/tickets-work` / `scripts/tickets.mjs complete <ID>`, which executes `verify`, checks `forbid_paths` / `constraints`, enforces `budget` diff limits, scans test integrity, runs optional `yanluo check`, releases the agent lock, records the handover, and stamps `- **proof:** verified_by=tickets.mjs:complete ...`. For `P0`/`P1` tickets or large diffs, run a fresh reviewer subagent on `git diff` first.
+5. **Release or park honestly when blocked:** Never leave a ticket locked/`IN_PROGRESS` at turn end. If blocked or needing input, run `scripts/tickets.mjs release <ID> --status PARKED --summary "..."` with what was tried and what a human must decide — never weaken tests or suppress assertions.
+6. **Keep `Tickets.md` deduplicated:** Check existing active entries before adding new tickets.
+7. **Optional Yanluo integration:** When the workspace uses Yanluo (`yanluo.config.json`, `yanluo.snapshot.json`, `.yanluo/logs/failures.md`), read `.yanluo/codebase-map.md` and `.yanluo/logs/failures.md` before changing verified flows, never weaken Yanluo contracts, treat `SNAPSHOT_DRIFT` as a real review gate, and use `/tickets-sync-yanluo` (and `yanluo tickets` for live board visualization).

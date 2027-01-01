@@ -6,13 +6,13 @@ Cross-project **Google Antigravity** plugin that turns open tasks, bugs, deferre
 
 | Component | Path | Purpose |
 |---|---|---|
-| **Always-on Rule** | `rules/AGENTS.md` | Enforces the 4-field `Tickets.md` format (`outcome`, `constraints`, `verify`, `budget`), automatic capture of open items, and honest `PARKED` / `NEEDS_DECISION` handling. |
-| **Skills** | `skills/tickets-add/` | `/tickets-add` — Capture rough notes or follow-ups into deduplicated tickets (vague items without `verify` become `NEEDS_DECISION`). |
-| | `skills/tickets-list/` | `/tickets-list` — Prioritized overview (`NEEDS_DECISION` → `PARKED` → `IN_PROGRESS` → `OPEN` → Yanluo status). |
-| | `skills/tickets-work/` | `/tickets-work` — Pick an open ticket, mark `IN_PROGRESS`, run an optional fresh reviewer on `P0`/`P1` diffs, and close deterministically via `tickets.mjs complete`. |
+| **Always-on Rule** | `rules/AGENTS.md` | Enforces the `Tickets.md` format (`goal`/Zielbild, `decisions`, `constraints`, `verify`, `budget`, `log`), multi-agent locking, painpoint derivation, and honest `PARKED` / `NEEDS_DECISION` handling. |
+| **Skills** | `skills/tickets-add/` | `/tickets-add` — Capture rough notes or follow-ups into deduplicated tickets with clear `goal` and `decisions` (items without `verify` or open product decisions become `NEEDS_DECISION`). |
+| | `skills/tickets-list/` | `/tickets-list` — Prioritized overview (`NEEDS_DECISION` → `PARKED` → `IN_PROGRESS` & active agents → `OPEN` → Painpoint Inbox → Yanluo status). |
+| | `skills/tickets-work/` | `/tickets-work` — Check active agents, lock via `claim`, log 1–2 sentence milestones & painpoints via `log`, run an optional fresh reviewer on `P0`/`P1` diffs, and close deterministically via `tickets.mjs complete`. |
 | | `skills/tickets-sync-yanluo/` | `/tickets-sync-yanluo` — Sync Yanluo failures (and optional coverage gaps) into deduplicated tickets sorted by blame layer. |
-| **Lifecycle Hooks** | `hooks.json` | **`SessionStart`** injects a compact `Tickets.md` + optional Yanluo summary on session open. **`Stop`** (max once per turn, low-noise) catches unverified manual `DONE` edits, enforces `IN_PROGRESS` cleanup, persists mentioned follow-ups, and optionally runs `yanluo check . [--snapshot]`. |
-| **Zero-Dep CLI** | `scripts/tickets.mjs` | Cross-platform Node.js (18+) helper used by skills and hooks (`status`, `list`, `next`, `add`, `update`, `complete`, `sync-yanluo`). |
+| **Lifecycle Hooks** | `hooks.json` | **`SessionStart`** injects `Tickets.md`, active agents/handovers, painpoint inbox, and optional Yanluo summary. **`Stop`** (max once per turn) catches unverified manual `DONE` edits, reconciles dangling agent locks, enforces `IN_PROGRESS` cleanup, persists follow-ups, and optionally runs `yanluo check . [--snapshot]`. |
+| **Zero-Dep CLI** | `scripts/tickets.mjs` | Cross-platform Node.js (18+) helper used by skills, hooks, and `yanluo tickets` (`status`, `list`, `next`, `add`, `claim`, `log`, `release`, `decide`, `agents`, `inbox`, `update`, `complete`, `sync-yanluo`). |
 
 ---
 
@@ -55,12 +55,19 @@ Each project keeps its own `Tickets.md` at the repository root:
 - **status:** OPEN
 - **priority:** P1
 - **source:** manual
-- **outcome:** Every file in `src/billing/` compiles with `"strict": true`
+- **goal:** Every file in `src/billing/` compiles cleanly with `"strict": true` and zero runtime regressions.
+- **decisions:**
+  - [resolved] Should legacy invoice exports remain compatible? -> Yes, preserve public exports.
 - **constraints:** No `any`, no `@ts-ignore`; do not edit `migrations/`
+- **forbid_paths:** migrations/
 - **verify:** `npm run typecheck && npm test -- billing`
 - **budget:** 60 min · diff <= 1000 lines
 - **notes:** —
+- **log:**
+  - `2027-01-01T21:15Z` · `agent-1` · Claimed ticket and audited 12 strict-mode errors.
 ```
+
+Runtime multi-agent coordination state (`.tickets/agents.json`, `.tickets/events.jsonl`, `.tickets/inbox.json`) is stored in git-ignored `.tickets/` (auto-created with `.tickets/.gitignore`) and visualized live via **`yanluo tickets .`**.
 
 ---
 

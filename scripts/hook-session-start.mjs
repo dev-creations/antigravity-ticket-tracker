@@ -15,6 +15,12 @@ import {
   findUnsyncedFailures,
   readLastRun,
 } from "./lib/yanluo.mjs";
+import {
+  computePathOverlaps,
+  isAgentStale,
+  loadAgentsRegistry,
+  loadInbox,
+} from "./lib/agents.mjs";
 
 function main() {
   const payload = readStdinJson();
@@ -33,8 +39,15 @@ function main() {
   const ticketsPath = getTicketsFilePath(workspaceRoot, config);
   const { exists, doc } = loadTicketsFile(ticketsPath);
   const yanluo = detectYanluo(workspaceRoot, config);
+  const registry = loadAgentsRegistry(workspaceRoot, config);
+  const inbox = loadInbox(workspaceRoot, config);
+  const timeoutMin = config.agentLockTimeoutMin ?? 30;
+  const activeAgents = registry.agents.filter(
+    (a) => a.status !== "idle" && !isAgentStale(a, timeoutMin)
+  );
+  const pendingInbox = inbox.items.filter((it) => it.status === "pending");
 
-  if (!exists && !yanluo.detected) {
+  if (!exists && !yanluo.detected && activeAgents.length === 0) {
     process.stdout.write("{}\n");
     return;
   }
@@ -45,7 +58,8 @@ function main() {
     const fileName = path.basename(ticketsPath);
     lines.push(
       `[ticket-tracker] ${fileName}: ${counts.OPEN} OPEN, ${counts.IN_PROGRESS} IN_PROGRESS, ` +
-        `${counts.PARKED} PARKED, ${counts.NEEDS_DECISION} NEEDS_DECISION, ${counts.DONE} DONE.`
+        `${counts.PARKED} PARKED, ${counts.NEEDS_DECISION} NEEDS_DECISION, ${counts.DONE} DONE` +
+        (pendingInbox.length > 0 ? ` · ${pendingInbox.length} pending painpoint(s) in inbox.` : ".")
     );
 
     const active = sortTicketsForTriage(doc.tickets)
@@ -57,6 +71,31 @@ function main() {
         .join(" | ");
       lines.push(`[ticket-tracker] Top items: ${preview}`);
     }
+  }
+
+  if (activeAgents.length > 0) {
+    const overlaps = computePathOverlaps(registry.agents, timeoutMin);
+    const agentPreview = activeAgents
+      .slice(0, 5)
+      .map((a) => {
+        const scope = a.claimed_paths?.length
+          ? ` (${a.claimed_paths.slice(0, 2).join(", ")})`
+          : "";
+        return `${a.id} -> ${a.ticket_id || "—"} [${a.phase}]${scope}`;
+      })
+      .join(" | ");
+    lines.push(
+      `[ticket-tracker] Active agents (${activeAgents.length}): ${agentPreview}` +
+        (overlaps.length > 0 ? ` · WARNING ${overlaps.length} path overlap(s)!` : "")
+    );
+  }
+
+  if (registry.recent_handovers.length > 0) {
+    const recent = registry.recent_handovers
+      .slice(0, 2)
+      .map((h) => `${h.agent_id} finished ${h.ticket_id} [${h.outcome_status}]: ${h.summary.slice(0, 72)}`)
+      .join(" | ");
+    lines.push(`[ticket-tracker] Recent handovers: ${recent}`);
   }
 
   if (yanluo.detected) {
