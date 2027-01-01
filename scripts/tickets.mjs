@@ -248,6 +248,8 @@ function cmdAdd(workspaceRoot, flags) {
     if (flags.budget) existing.fields.budget = String(flags.budget).trim();
     if (flags.priority) existing.fields.priority = normalizePriority(flags.priority);
     if (flags.status) existing.fields.status = status;
+    if (flags.ref) existing.fields.ref = String(flags.ref).trim();
+    if (flags.forbid_paths) existing.fields.forbid_paths = String(flags.forbid_paths).trim();
     saveTicketsFile(filePath, doc);
     if (flags.json) {
       printJson({ action: "updated_existing", ticket: existing, ticketsFile: filePath });
@@ -841,9 +843,9 @@ Commands:
   status [--cwd <dir>] [--json]
   list [--cwd <dir>] [--status OPEN,PARKED,...] [--json]
   next [--cwd <dir>] [--json]
-  add --title <text> [--outcome <text>] [--constraints <text>] [--verify <cmd>]
-      [--budget <text>] [--priority P0..P3] [--status <status>] [--source <src>]
-      [--notes <text>] [--ref <text>] [--cwd <dir>] [--json]
+  add --title <text> [--outcome <text>] [--constraints <text>] [--forbid_paths <paths>]
+      [--verify <cmd>] [--budget <text>] [--priority P0..P3] [--status <status>]
+      [--source <src>] [--notes <text>] [--ref <text>] [--cwd <dir>] [--json]
   update <T-NNN> [--status <status>] [--priority P0..P3] [--notes <text>]
       [--verify <cmd>] [--outcome <text>] [--constraints <text>] [--forbid_paths <paths>]
       [--ref <text>] [--force-done] [--cwd <dir>] [--json]

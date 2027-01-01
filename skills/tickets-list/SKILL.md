@@ -34,7 +34,7 @@ Present the summary in high-signal decision order (keep it brief):
 3. **Open Queue (`OPEN`):** Sorted by priority (`P0` → `P3`), showing `ID`, title, and `verify` command.
 4. **Optional Yanluo signal (only if `yanluo.detected === true` in JSON output):**
    - Report last-run pass/fail count, primary blame layer, and coverage percent if available.
-   - If `yanluo.unsynced_failures > 0`, note that `/tickets-sync-yanluo` can import them into `Tickets.md`.
+   - If `yanluo.unsyncedFailures > 0`, note that `/tickets-sync-yanluo` can import them into `Tickets.md`.
 5. **Done count:** One-line count of completed tickets (only list details if the user asks).
 
 If `Tickets.md` does not exist yet in the workspace, tell the user clearly and offer to initialize it from current project TODOs, chat notes, or Yanluo logs.
