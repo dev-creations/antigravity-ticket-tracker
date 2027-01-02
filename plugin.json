@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "ticket-tracker",
   "displayName": "Ticket Tracker",
-  "version": "0.3.0",
-  "description": "Cross-project Software Factory ticket layer for Antigravity: structured Tickets.md with clear goal & product decisions, multi-agent locking & activity registry (.tickets/), concise worklogs with hybrid painpoint derivation, deterministic completion gates, and Yanluo integration.",
+  "version": "0.4.0",
+  "description": "Cross-project Software Factory ticket layer for Antigravity: 6-status Tickets.md with empirical research & product decisions, multi-agent locking with idle TTL (.tickets/), project knowledge & curated memory, anti-slop walkthrough/screenshot completion gates, and Yanluo Factory integration.",
   "author": {
     "name": "dev-creations",
     "url": "https://github.com/dev-creations"

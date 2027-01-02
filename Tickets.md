@@ -85,7 +85,7 @@
   - `2027-01-02T04:54:04Z` · `agent-plugin-t005` · Added tickets.mjs init-knowledge (Product.md/Principles.md/Features.md/features/<slug>.md matching Yanluo parser), curated memory.json reflect/approve/prune/meditate CLI + complete --reflect matching Yanluo MemoryEntry schema identically, progressive-disclosure SessionStart (<= 8 lines), rules/AGENTS.md rule 8, and regression tests (20/20 pass, strict validation pass, independent review PASS).
 
 ## T-006 · Add /tickets-statechart and /tickets-audit-tests skills and release v0.4.0
-- **status:** OPEN
+- **status:** DONE
 - **priority:** P1
 - **source:** session
 - **goal:** Add concise skills/tickets-statechart/SKILL.md (operator-POV Mermaid statecharts <= 20 arrows for pre-dev review and post-verify counterexamples) and skills/tickets-audit-tests/SKILL.md (anti-slop test audit against Features.md), update README.md and plugin.json to v0.4.0, and verify all tests and strict validation pass.
@@ -93,7 +93,12 @@
 - **verify:** `node --test test/*.test.mjs && agy plugin validate --strict .`
 - **budget:** 45 min · diff <= 350 lines
 - **ref:** skills/ · plugin.json · README.md
-- **notes:** Completes the Software Factory skill suite in ticket-tracker.
+- **proof:** verified_by=tickets.mjs:complete · exit=0 · 22.4s · diff=+129/-16 · walkthrough=ok · review=PASS · 2027-01-02T05:17:20.188Z
+- **notes:** Added concise skills/tickets-statechart/SKILL.md (45 lines) and skills/tickets-audit-tests/SKILL.md (43 lines), bumped plugin.json to v0.4.0, and updated README.md with all v0.4.0 capabilities (23/23 tests pass, strict plugin validation passed with 7 skills, independent P1 review PASS).
+- **log:**
+  - `2027-01-02T05:11:21Z` · `agent-plugin-t006` · Adding /tickets-statechart and /tickets-audit-tests skills and preparing v0.4.0 release.
+  - `2027-01-02T05:17:20Z` · `agent-plugin-t006` · Walkthrough: Validated both new skills via agy plugin validate --strict . (7 skills), verified all CLI flags/config keys/rules against tickets.mjs and yanluo, and ran full 23/23 test suite.
+  - `2027-01-02T05:17:20Z` · `agent-plugin-t006` · Added concise skills/tickets-statechart/SKILL.md (45 lines) and skills/tickets-audit-tests/SKILL.md (43 lines), bumped plugin.json to v0.4.0, and updated README.md with all v0.4.0 capabilities (23/23 tests pass, strict plugin validation passed with 7 skills, independent P1 review PASS).
 
 ## T-007 · Add idle agent TTL expiry and explicit agent unregister command
 - **status:** DONE
