@@ -19,6 +19,11 @@ import {
   parseDiffBudget,
 } from "../scripts/lib/verify.mjs";
 
+import {
+  addInboxItem,
+  resolveAgentIdentity,
+} from "../scripts/lib/agents.mjs";
+
 const PLUGIN_ROOT = path.resolve(import.meta.dirname, "..");
 const CLI = path.join(PLUGIN_ROOT, "scripts", "tickets.mjs");
 const HOOK_START = path.join(PLUGIN_ROOT, "scripts", "hook-session-start.mjs");
@@ -987,6 +992,8 @@ test("multi-agent claim locking, overlap warnings, hybrid painpoint derivation, 
     );
     assert.equal(logInbox.derived.mode, "inbox");
     assert.equal(logInbox.derived.item.id, "PP-001");
+    assert.equal(logInbox.derived.item.agent_id, "agent-a");
+    assert.match(logInbox.derived.item.title, /yanluo\.config\.json/);
 
     // Promote PP-001 from inbox -> creates T-004 [NEEDS_DECISION]
     const approved = JSON.parse(
@@ -1053,6 +1060,90 @@ test("multi-agent claim locking, overlap warnings, hybrid painpoint derivation, 
     assert.ok(statusJson.recentEvents.some((e) => e.type === "claim"));
     assert.ok(statusJson.recentEvents.some((e) => e.type === "complete"));
     assert.ok(statusJson.recentEvents.some((e) => e.type === "park"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("painpoint inbox preserves resolved agent_id and keeps filenames/versions intact in titles", () => {
+  const resolved = resolveAgentIdentity({
+    id: "agent-neon",
+    label: "Agent Neon",
+    color: "#2563eb",
+  });
+  assert.equal(resolved.id, "agent-neon");
+  assert.equal(
+    resolveAgentIdentity({ agent: "agent-explicit", id: "agent-fallback" }).id,
+    "agent-explicit"
+  );
+
+  const dir = mkTempDir("painpoint-regression");
+  try {
+    initGitRepo(dir);
+
+    const direct = addInboxItem(dir, {}, {
+      ticketId: "T-001",
+      agent: resolved,
+      painpoint: "build-bundle.mjs embeds v0.3.0 stubs. Extract to a helper module.",
+    });
+    assert.equal(direct.action, "added");
+    assert.equal(direct.item.agent_id, "agent-neon");
+    assert.equal(direct.item.title, "build-bundle.mjs embeds v0.3.0 stubs");
+
+    runCli([
+      "add",
+      "--cwd",
+      dir,
+      "--title",
+      "Audit bundle generator",
+      "--verify",
+      `\`"${process.execPath}" -e "process.exit(0)"\``,
+    ]);
+
+    const loggedInbox = JSON.parse(
+      runCli([
+        "log",
+        "T-001",
+        "--cwd",
+        dir,
+        "--agent",
+        "agent-neon",
+        "--summary",
+        "Audited bundler.",
+        "--painpoint",
+        "build-bundle.mjs handles routing and fixtures together. Consider splitting it.",
+        "--json",
+      ])
+    );
+    assert.equal(loggedInbox.derived.mode, "inbox");
+    assert.equal(loggedInbox.derived.item.agent_id, "agent-neon");
+    assert.equal(
+      loggedInbox.derived.item.title,
+      "build-bundle.mjs handles routing and fixtures together"
+    );
+
+    const loggedTicket = JSON.parse(
+      runCli([
+        "log",
+        "T-001",
+        "--cwd",
+        dir,
+        "--agent",
+        "agent-neon",
+        "--summary",
+        "Checked version pin.",
+        "--painpoint",
+        "Bump build-bundle.mjs target to v0.3.0. Verify bundle output.",
+        "--painpoint-verify",
+        `\`"${process.execPath}" -e "process.exit(0)"\``,
+        "--json",
+      ])
+    );
+    assert.equal(loggedTicket.derived.mode, "ticket_created");
+    assert.equal(
+      loggedTicket.derived.ticket.title,
+      "Bump build-bundle.mjs target to v0.3.0"
+    );
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -106,24 +106,25 @@ function defaultLabelForAgentId(agentId) {
     .join(" ");
 }
 
-export function resolveAgentIdentity({ agent, label, color } = {}) {
+export function resolveAgentIdentity({ id, agent, label, color } = {}) {
   const rawId =
     (typeof agent === "string" && agent.trim()) ||
+    (typeof id === "string" && id.trim()) ||
     process.env.TICKET_TRACKER_AGENT ||
     process.env.AGY_AGENT_ID ||
     `agent-${os.hostname().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 12) || "local"}`;
 
-  const id = rawId.trim().replace(/\s+/g, "-");
+  const resolvedId = rawId.trim().replace(/\s+/g, "-");
   return {
-    id,
+    id: resolvedId,
     label:
       typeof label === "string" && label.trim()
         ? label.trim()
-        : defaultLabelForAgentId(id),
+        : defaultLabelForAgentId(resolvedId),
     color:
       typeof color === "string" && /^#[0-9a-fA-F]{6}$/.test(color.trim())
         ? color.trim()
-        : colorForAgentId(id),
+        : colorForAgentId(resolvedId),
   };
 }
 
@@ -604,7 +605,7 @@ export function addInboxItem(
   const cleanPainpoint = String(painpoint || "").trim();
   const cleanTitle =
     String(title || "").trim() ||
-    cleanPainpoint.split(/[.!?\n]/)[0].trim().slice(0, 88) ||
+    cleanPainpoint.split(/[.!?](?:\s|$)|\r?\n/)[0].trim().slice(0, 88) ||
     `Address painpoint from ${ticketId || "session"}`;
 
   return withRuntimeLock(dir, () => {

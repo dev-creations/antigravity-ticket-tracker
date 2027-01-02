@@ -136,7 +136,7 @@ function derivePainpoint({
   const hasVerify = isConcreteVerifyValue(painpointVerify);
   const title =
     String(painpointTitle || "").trim() ||
-    cleanPain.split(/[.!?\n]/)[0].trim().slice(0, 88) ||
+    cleanPain.split(/[.!?](?:\s|$)|\r?\n/)[0].trim().slice(0, 88) ||
     `Follow up painpoint from ${parentTicketId}`;
   const priority = normalizePriority(painpointPriority, "P2");
 

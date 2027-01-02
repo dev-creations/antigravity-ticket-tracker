@@ -4,7 +4,7 @@
 > Status values: `OPEN` | `IN_PROGRESS` | `PARKED` | `NEEDS_DECISION` | `DONE`
 
 ## T-001 · Fix addInboxItem agent_id fallback and filename-safe painpoint title split
-- **status:** OPEN
+- **status:** DONE
 - **priority:** P1
 - **source:** session
 - **goal:** resolveAgentIdentity accepts existing identity objects ({ id, label, color }) so inbox items preserve agent_id instead of falling back to hostname, and painpoint title extraction splits only on sentence endings rather than dots inside filenames like build-bundle.mjs.
@@ -12,7 +12,12 @@
 - **verify:** `node --test test/*.test.mjs && agy plugin validate --strict .`
 - **budget:** 30 min · diff <= 150 lines
 - **ref:** scripts/lib/agents.mjs · test/ticket-tracker.test.mjs
-- **notes:** Discovered while dogfooding T-001 in Yanluo (PP-001 had agent-tomberry and truncated title at build-bundle).
+- **proof:** verified_by=tickets.mjs:complete · exit=0 · 10.5s · diff=+99/-7 · review=PASS · 2027-01-02T04:08:22.744Z
+- **notes:** Fixed resolveAgentIdentity to accept existing identity objects ({ id, label, color }) and updated painpoint title extraction to split only on real sentence boundaries in agents.mjs and tickets.mjs; added regression coverage (12/12 tests passing, strict plugin validation passed).
+- **log:**
+  - `2027-01-02T04:06:47Z` · `agent-plugin-t001` · Claimed T-001 to fix agent_id fallback and filename-safe title extraction.
+  - `2027-01-02T04:08:00Z` · `agent-plugin-t001` · Updated resolveAgentIdentity to accept id, switched painpoint title split to sentence-boundary regex in agents.mjs and tickets.mjs, and added regression tests (12/12 pass, strict plugin validation passed).
+  - `2027-01-02T04:08:22Z` · `agent-plugin-t001` · Fixed resolveAgentIdentity to accept existing identity objects ({ id, label, color }) and updated painpoint title extraction to split only on real sentence boundaries in agents.mjs and tickets.mjs; added regression coverage (12/12 tests passing, strict plugin validation passed).
 
 ## T-002 · Add feature field, agent session_id tracking, and strict NEEDS_DECISION quality guards
 - **status:** OPEN
