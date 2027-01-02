@@ -115,3 +115,20 @@
   - `2027-01-02T04:55:29Z` · `agent-plugin-t007` · Implementing idle agent TTL expiry and explicit unregister command.
   - `2027-01-02T05:10:09Z` · `agent-plugin-t007` · Walkthrough: Dogfooded agents on clean temp repo (no .tickets created), verified active-lock refusal without --force, release --unregister, complete --unregister, and TTL auto-eviction; 23/23 tests and strict plugin validation passed.
   - `2027-01-02T05:10:09Z` · `agent-plugin-t007` · Added agentIdleTtlMin config (default 15, 0 = immediate expiry, env override), pruneExpiredIdleAgents/evictExpiredIdleAgents auto-eviction preserving active agents and recent_handovers, unregisterAgent + tickets.mjs agents unregister <id> [--force], BOOLEAN_FLAGS parseArgs guard, --unregister on complete/release, and 3 regression test suites (23/23 pass, strict plugin validation pass, independent review PASS).
+
+## T-008 · Add stable PG-/PR- reference IDs to init-knowledge scaffolds
+- **status:** DONE
+- **priority:** P1
+- **source:** session
+- **feature:** project-knowledge
+- **goal:** Update tickets.mjs init-knowledge so newly scaffolded Product.md and Principles.md embed stable explicit reference IDs ([PG-001], [PR-001]) matching Yanluo Project tab and M-001/T-001 conventions, plus update rules/AGENTS.md and regression tests.
+- **constraints:** Preserve existing files without --force; keep templates concise (~1 page) and backward-compatible.
+- **verify:** node --test test/*.test.mjs && agy plugin validate --strict .
+- **budget:** 30 min · diff <= 180 lines
+- **ref:** scripts/tickets.mjs · rules/AGENTS.md · test/ticket-tracker.test.mjs
+- **proof:** verified_by=tickets.mjs:complete · exit=0 · 22.8s · diff=+20/-9 · walkthrough=ok · 2027-01-02T10:05:13.514Z
+- **notes:** Embedded stable [PG-001]..[PG-004] and [PR-001]..[PR-005] reference IDs in init-knowledge Product.md/Principles.md templates plus PG-001/PR-001 justification hint in features/<slug>.md, documented PG-NNN/PR-NNN/M-NNN IDs in rules/AGENTS.md rule 8, and extended init-knowledge regression tests (23/23 pass, strict plugin validation pass).
+- **log:**
+  - `2027-01-02T10:02:55Z` · `agent-plugin-t008` · Adding stable PG-/PR- reference IDs to init-knowledge Product.md and Principles.md scaffolds.
+  - `2027-01-02T10:05:13Z` · `agent-plugin-t008` · Walkthrough: Ran init-knowledge --feature billing in a temp workspace, confirmed [PG-001]..[PG-004] in Product.md, [PR-001]..[PR-005] in Principles.md, PG-001/PR-001 justification citation in features/billing.md, and idempotent skip on re-run.
+  - `2027-01-02T10:05:13Z` · `agent-plugin-t008` · Embedded stable [PG-001]..[PG-004] and [PR-001]..[PR-005] reference IDs in init-knowledge Product.md/Principles.md templates plus PG-001/PR-001 justification hint in features/<slug>.md, documented PG-NNN/PR-NNN/M-NNN IDs in rules/AGENTS.md rule 8, and extended init-knowledge regression tests (23/23 pass, strict plugin validation pass).

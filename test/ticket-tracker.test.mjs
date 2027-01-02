@@ -1468,27 +1468,38 @@ test("UI changes require persisted screenshot proof, walkthrough stamps proof & 
   }
 });
 
-test("init-knowledge scaffolds lean Product/Principles/Features/feature docs idempotently without overwriting", () => {
+test("init-knowledge scaffolds lean Product/Principles/Features/feature docs with PG-/PR- IDs idempotently without overwriting", () => {
   const dir = mkTempDir("init-knowledge");
   try {
     const first = JSON.parse(runCli(["init-knowledge", "--cwd", dir, "--feature", "auth", "--json"]));
     assert.equal(first.ok, true);
     assert.deepEqual(first.created, ["Product.md", "Principles.md", "Features.md", "features/auth.md"]);
-    assert.match(fs.readFileSync(path.join(dir, "Product.md"), "utf8"), /## Vision/);
-    assert.match(fs.readFileSync(path.join(dir, "Principles.md"), "utf8"), /^- Verify every change/m);
+    const productMd = fs.readFileSync(path.join(dir, "Product.md"), "utf8");
+    const principlesMd = fs.readFileSync(path.join(dir, "Principles.md"), "utf8");
+    const featureMd = fs.readFileSync(path.join(dir, "features", "auth.md"), "utf8");
+    assert.match(productMd, /## Vision[\s\S]+- \*\*\[PG-001\]/);
+    assert.match(productMd, /## Core Differentiators[\s\S]+1\. \*\*\[PG-002\]/);
+    assert.match(productMd, /2\. \*\*\[PG-003\]/);
+    assert.match(productMd, /## Success Metrics[\s\S]+- \*\*\[PG-004\]/);
+    assert.match(principlesMd, /^- \*\*\[PR-001\]/m);
+    assert.match(principlesMd, /^- \*\*\[PR-005\]/m);
     assert.match(fs.readFileSync(path.join(dir, "Features.md"), "utf8"), /\| `auth` \| Planned \|/);
-    assert.match(fs.readFileSync(path.join(dir, "features", "auth.md"), "utf8"), /```mermaid[\s\S]+stateDiagram-v2/);
+    assert.match(featureMd, /## Justification[\s\S]+PG-001[\s\S]+PR-001/);
+    assert.match(featureMd, /```mermaid[\s\S]+stateDiagram-v2/);
 
     // Second run preserves user edits unless --force is passed
     fs.writeFileSync(path.join(dir, "Product.md"), "# Custom Vision\n", "utf8");
+    fs.writeFileSync(path.join(dir, "Principles.md"), "# Custom Principles\n", "utf8");
     const second = JSON.parse(runCli(["init-knowledge", "--cwd", dir, "--feature", "auth", "--json"]));
     assert.deepEqual(second.created, []);
     assert.deepEqual(second.skipped, ["Product.md", "Principles.md", "Features.md", "features/auth.md"]);
     assert.equal(fs.readFileSync(path.join(dir, "Product.md"), "utf8"), "# Custom Vision\n");
+    assert.equal(fs.readFileSync(path.join(dir, "Principles.md"), "utf8"), "# Custom Principles\n");
 
     const forced = JSON.parse(runCli(["init-knowledge", "--cwd", dir, "--force", "--json"]));
     assert.deepEqual(forced.overwritten, ["Product.md", "Principles.md", "Features.md"]);
-    assert.match(fs.readFileSync(path.join(dir, "Product.md"), "utf8"), /## Vision/);
+    assert.match(fs.readFileSync(path.join(dir, "Product.md"), "utf8"), /\[PG-001\]/);
+    assert.match(fs.readFileSync(path.join(dir, "Principles.md"), "utf8"), /\[PR-001\]/);
     assert.equal(JSON.parse(runCliExpectFail(["init-knowledge", "--cwd", dir, "--feature", "../escape", "--json"]).stdout).ok, false);
     const bareDir = mkTempDir("init-bare");
     try {
