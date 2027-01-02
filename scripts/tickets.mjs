@@ -54,6 +54,7 @@ import {
   claimAgentTicket,
   computePathOverlaps,
   ensureRuntimeDir,
+  evictExpiredIdleAgents,
   heartbeatAgent,
   isAgentStale,
   loadAgentsRegistry,
@@ -67,10 +68,15 @@ import {
   releaseAgentTicket,
   resolveAgentIdentity,
   resolveSessionId,
+  unregisterAgent,
   updateInboxItem,
   updateMemoryItem,
   VALID_MEMORY_CATEGORIES,
 } from "./lib/agents.mjs";
+
+const BOOLEAN_FLAGS = new Set(
+  "json force prune unregister all apply ui research dry-run force-done keep-status derive-decision include-gaps resolve-passing prune-stale require-walkthrough skip-walkthrough skip-screenshot allow-new-docs allow-comments skip-diff-budget allow-test-changes skip-constraints skip-yanluo".split(" ")
+);
 
 function parseArgs(argv) {
   const positional = [];
@@ -82,7 +88,7 @@ function parseArgs(argv) {
       const key = token.slice(2);
       const next = argv[i + 1];
       let val = true;
-      if (next !== undefined && !next.startsWith("--")) {
+      if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith("--")) {
         val = next;
         i++;
       }
@@ -265,6 +271,15 @@ function derivePainpoint({
     });
   }
   return { mode: "inbox", item: inboxRes.item, action: inboxRes.action };
+}
+
+function emitAgentUnregisterEvent(workspaceRoot, config, relRes, sessionId, ticketId, verb) {
+  if (!relRes?.unregistered) return;
+  appendEvent(workspaceRoot, config, {
+    type: "agent_unregister", agent_id: relRes.identity.id, agent_label: relRes.identity.label,
+    agent_color: relRes.identity.color, session_id: relRes.handover?.session_id ?? sessionId,
+    ticket_id: ticketId, summary: `Unregistered agent ${relRes.identity.id} on ${verb} of ${ticketId}`,
+  });
 }
 
 function cmdStatus(workspaceRoot, flags) {
@@ -859,6 +874,7 @@ function cmdRelease(workspaceRoot, args, flags, multi) {
     outcomeStatus: nextStatus,
     summary,
     touchedFiles: normalizePathList(flags.files || ""),
+    unregister: Boolean(flags.unregister),
   });
 
   appendEvent(workspaceRoot, config, {
@@ -874,16 +890,18 @@ function cmdRelease(workspaceRoot, args, flags, multi) {
     summary,
     painpoint: typeof flags.painpoint === "string" ? flags.painpoint.trim() : undefined,
   });
+  emitAgentUnregisterEvent(workspaceRoot, config, relRes, sessionId, ticket.id, "release");
 
   const payload = {
     ok: true,
     action: "released",
     ticket,
     handover: relRes.handover,
+    unregistered: relRes.unregistered,
     derived: derivedResult,
   };
   if (flags.json) printJson(payload);
-  else console.log(`Released ${ticket.id} [${nextStatus}] by ${relRes.identity.id}`);
+  else console.log(`Released ${ticket.id} [${nextStatus}] by ${relRes.identity.id}${relRes.unregistered ? " (unregistered)" : ""}`);
 }
 
 function cmdLog(workspaceRoot, args, flags) {
@@ -1021,13 +1039,24 @@ function cmdLog(workspaceRoot, args, flags) {
   }
 }
 
-function cmdAgents(workspaceRoot, flags) {
+function cmdAgents(workspaceRoot, args, flags) {
   const config = loadConfig(workspaceRoot);
-  const timeoutMin = config.agentLockTimeoutMin ?? 30;
-  let pruned = [];
-  if (flags.prune) {
-    pruned = pruneStaleAgents(workspaceRoot, config);
+  const sub = (args[0] || "").toLowerCase();
+  const fail = (p) => { if (flags.json) printJson(p); else console.error(`Error: ${p.error}`); process.exit(1); };
+  if (sub === "unregister") {
+    const agentId = (args[1] || "").trim();
+    if (!agentId) fail({ ok: false, error: "Agent ID is required. Usage: tickets.mjs agents unregister <agent-id> [--force]" });
+    const res = unregisterAgent(workspaceRoot, agentId, { config, force: Boolean(flags.force), reason: typeof flags.reason === "string" ? flags.reason.trim() : "" });
+    if (!res.ok) fail(res);
+    if (flags.json) printJson({ ok: true, action: "unregistered", agent: res.agent, forced: res.forced });
+    else console.log(`Unregistered agent ${res.agent.id}${res.forced ? " (forced)" : ""}`);
+    return;
   }
+  if (sub && sub !== "list") fail({ ok: false, error: `Unknown agents subcommand: ${sub}. Use list | unregister <agent-id>.` });
+
+  const timeoutMin = config.agentLockTimeoutMin ?? 30;
+  const pruned = flags.prune ? pruneStaleAgents(workspaceRoot, config) : [];
+  const evictedIdle = evictExpiredIdleAgents(workspaceRoot, config);
 
   const registry = loadAgentsRegistry(workspaceRoot, config);
   const active = registry.agents
@@ -1042,6 +1071,7 @@ function cmdAgents(workspaceRoot, flags) {
     overlaps,
     recentHandovers: registry.recent_handovers.slice(0, 10),
     pruned,
+    evictedIdle: evictedIdle.map((a) => ({ id: a.id, heartbeat_at: a.heartbeat_at || a.last_seen || a.updated_at || null })),
   };
 
   if (flags.json) {
@@ -1670,11 +1700,12 @@ function cmdComplete(workspaceRoot, args, flags) {
   const parsedOwner = parseOwnerField(ticket.fields.owner);
   const explicitSession = typeof flags["session-id"] === "string" ? flags["session-id"].trim() : "";
   const sessionId = resolveSessionId(explicitSession || parsedOwner?.sessionId);
-  const hasAgentContext = Boolean(
-    flags.agent || parsedOwner?.id || sessionId || process.env.TICKET_TRACKER_AGENT
-  );
+  const flagAgent = typeof flags.agent === "string" && flags.agent.trim() ? flags.agent.trim() : null;
+  const activeAgentId = flagAgent || parsedOwner?.id || (flags.unregister
+    ? loadAgentsRegistry(workspaceRoot, config).agents.find((a) => a.status !== "idle" && String(a.ticket_id || "").toUpperCase() === ticket.id)?.id : null);
+  const hasAgentContext = Boolean(activeAgentId || sessionId || process.env.TICKET_TRACKER_AGENT || process.env.AGY_AGENT_ID);
   const identity = resolveAgentIdentity({
-    agent: flags.agent || parsedOwner?.id,
+    agent: activeAgentId,
     label: flags.label,
     color: flags.color,
   });
@@ -1762,6 +1793,7 @@ function cmdComplete(workspaceRoot, args, flags) {
       outcomeStatus: "DONE",
       summary: completionSummary,
       touchedFiles: diff.isGitRepo ? diff.touchedFiles : [],
+      unregister: Boolean(flags.unregister),
     });
   }
   if (hasAgentContext || screenshotProof) {
@@ -1780,6 +1812,7 @@ function cmdComplete(workspaceRoot, args, flags) {
       ...(walkthrough ? { walkthrough } : {}),
       ...(screenshotProof ? { proof_screenshot: screenshotProof.relPath } : {}),
     });
+    emitAgentUnregisterEvent(workspaceRoot, config, relRes, sessionId, ticket.id, "completion");
   }
 
   const payload = {
@@ -1803,6 +1836,7 @@ function cmdComplete(workspaceRoot, args, flags) {
         }
       : null,
     yanluoChecked,
+    unregistered: Boolean(relRes?.unregistered),
     derived: derivedResult,
     reflected: reflectResult,
   };
@@ -1812,6 +1846,7 @@ function cmdComplete(workspaceRoot, args, flags) {
   } else {
     console.log(`Completed ${ticket.id} [DONE] · ${ticket.title}`);
     console.log(`  proof: ${proof}`);
+    if (relRes?.unregistered) console.log(`  agent: unregistered ${relRes.identity.id}`);
     if (screenshotProof) {
       console.log(`  screenshot: ${screenshotProof.relPath}`);
     }
@@ -2230,11 +2265,11 @@ Commands:
       [--cwd <dir>] [--json]
   release <T-NNN> [--agent <id>] [--session-id <id>] [--status RESEARCH|OPEN|PARKED|NEEDS_DECISION]
       [--feature <slug>] [--goal <text>] [--verify <cmd>] [--question <text>] [--options <A | B>]
-      [--summary <text>] [--painpoint <text>] [--notes <text>] [--files <paths>]
+      [--summary <text>] [--painpoint <text>] [--notes <text>] [--files <paths>] [--unregister]
       [--cwd <dir>] [--json]
   decide <T-NNN> --answer <text> [--question <substr>] [--verify <cmd>] [--goal <text>]
       [--keep-status] [--cwd <dir>] [--json]
-  agents [--prune] [--cwd <dir>] [--json]
+  agents [list|unregister <agent-id>] [--prune] [--force] [--reason <text>] [--cwd <dir>] [--json]
   inbox [list|approve <PP-NNN>|dismiss <PP-NNN>] [--verify <cmd>] [--feature <slug>]
       [--question <text>] [--options <A | B>] [--decisions <q>] [--status <status>]
       [--priority P0..P3] [--title <text>] [--goal <text>] [--all] [--cwd <dir>] [--json]
@@ -2244,7 +2279,7 @@ Commands:
   complete <T-NNN> [--agent <id>] [--session-id <id>] [--notes <text>] [--ref <text>]
       [--walkthrough <text>] [--screenshot <img-path>] [--ui] [--review-verdict PASS]
       [--reflect <lesson>] [--reflect-category pattern|principle|gotcha|verification]
-      [--painpoint <text>] [--painpoint-verify <cmd>] [--timeout <sec>]
+      [--painpoint <text>] [--painpoint-verify <cmd>] [--unregister] [--timeout <sec>]
       [--require-walkthrough] [--skip-walkthrough] [--skip-screenshot] [--allow-new-docs]
       [--allow-comments] [--skip-diff-budget] [--allow-test-changes] [--skip-constraints]
       [--skip-yanluo] [--cwd <dir>] [--json]
@@ -2285,7 +2320,7 @@ switch (command) {
     cmdDecide(workspaceRoot, args, flags);
     break;
   case "agents":
-    cmdAgents(workspaceRoot, flags);
+    cmdAgents(workspaceRoot, args, flags);
     break;
   case "inbox":
     cmdInbox(workspaceRoot, args, flags, multi);

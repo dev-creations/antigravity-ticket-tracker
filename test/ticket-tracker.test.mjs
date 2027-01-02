@@ -23,8 +23,10 @@ import {
 
 import {
   addInboxItem,
+  pruneExpiredIdleAgents,
   resolveAgentIdentity,
 } from "../scripts/lib/agents.mjs";
+import { loadConfig } from "../scripts/lib/workspace.mjs";
 
 const PLUGIN_ROOT = path.resolve(import.meta.dirname, "..");
 const CLI = path.join(PLUGIN_ROOT, "scripts", "tickets.mjs");
@@ -1605,4 +1607,99 @@ test("SessionStart progressive disclosure surfaces knowledge pointers and [New] 
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("idle agent TTL config validation and auto-eviction preserve working agents, recent_handovers, and clean repos", () => {
+  const dir = mkTempDir("idle-ttl");
+  const passCmd = `\`"${process.execPath}" -e "process.exit(0)"\``;
+  try {
+    assert.equal(loadConfig(dir).agentIdleTtlMin, 15);
+    assert.equal(JSON.parse(runCli(["agents", "--cwd", dir, "--json"])).active.length, 0);
+    assert.equal(JSON.parse(runCliExpectFail(["agents", "unregister", "ghost", "--cwd", dir, "--json"]).stdout).notFound, true);
+    assert.equal(fs.existsSync(path.join(dir, ".tickets")), false);
+    for (const [raw, expected] of [[0, 0], [5, 5], [-3, 15], ["bad", 15], [null, 15]]) {
+      fs.writeFileSync(path.join(dir, ".ticket-tracker.json"), JSON.stringify({ agentIdleTtlMin: raw }));
+      assert.equal(loadConfig(dir).agentIdleTtlMin, expected);
+    }
+    fs.rmSync(path.join(dir, ".ticket-tracker.json"));
+    const prevEnv = process.env.TICKET_TRACKER_IDLE_TTL_MIN;
+    try {
+      process.env.TICKET_TRACKER_IDLE_TTL_MIN = "0"; assert.equal(loadConfig(dir).agentIdleTtlMin, 0);
+      process.env.TICKET_TRACKER_IDLE_TTL_MIN = "bad"; assert.equal(loadConfig(dir).agentIdleTtlMin, 15);
+    } finally { if (prevEnv === undefined) delete process.env.TICKET_TRACKER_IDLE_TTL_MIN; else process.env.TICKET_TRACKER_IDLE_TTL_MIN = prevEnv; }
+
+    const now = Date.now(), oldIso = new Date(now - 20 * 60_000).toISOString(), staleIso = new Date(now - 45 * 60_000).toISOString();
+    const memReg = {
+      agents: [
+        { id: "a-old", status: "idle", ticket_id: null, last_seen: oldIso },
+        { id: "a-fresh", status: "idle", ticket_id: null, updated_at: new Date(now - 2 * 60_000).toISOString() },
+        { id: "a-working", status: "working", ticket_id: "T-001", heartbeat_at: oldIso },
+        { id: "a-locked-idle", status: "idle", ticket_id: "T-002", heartbeat_at: oldIso },
+      ],
+      recent_handovers: [{ agent_id: "a-old", ticket_id: "T-000", outcome_status: "DONE" }],
+    };
+    assert.deepEqual(pruneExpiredIdleAgents(memReg, 15, now).map((a) => a.id), ["a-old"]);
+    assert.deepEqual([memReg.agents.map((a) => a.id), memReg.recent_handovers.length], [["a-fresh", "a-working", "a-locked-idle"], 1]);
+
+    for (const t of ["Old idle", "Active work", "Fresh idle"]) runCli(["add", "--cwd", dir, "--title", t, "--verify", passCmd]);
+    runCli(["claim", "T-001", "--cwd", dir, "--agent", "agent-old"]); runCli(["release", "T-001", "--cwd", dir, "--status", "OPEN"]);
+    runCli(["claim", "T-002", "--cwd", dir, "--agent", "agent-working"]);
+    runCli(["claim", "T-003", "--cwd", dir, "--agent", "agent-fresh"]); runCli(["release", "T-003", "--cwd", dir, "--status", "OPEN"]);
+    const agentsPath = path.join(dir, ".tickets", "agents.json");
+    const reg = JSON.parse(fs.readFileSync(agentsPath, "utf8"));
+    for (const a of reg.agents) if (a.id !== "agent-fresh") a.heartbeat_at = a.id === "agent-working" ? staleIso : oldIso;
+    fs.writeFileSync(agentsPath, JSON.stringify(reg, null, 2));
+
+    const res = JSON.parse(runCli(["agents", "--cwd", dir, "--json"]));
+    assert.deepEqual([res.evictedIdle.map((a) => a.id), res.active.map((a) => a.id), res.idle.map((a) => a.id), res.recentHandovers.length],
+      [["agent-old"], ["agent-working"], ["agent-fresh"], 2]);
+    assert.deepEqual(JSON.parse(fs.readFileSync(agentsPath, "utf8")).agents.map((a) => a.id), ["agent-working", "agent-fresh"]);
+
+    fs.writeFileSync(path.join(dir, ".ticket-tracker.json"), JSON.stringify({ agentIdleTtlMin: 0 }));
+    const resPrune = JSON.parse(runCli(["agents", "--prune", "--cwd", dir, "--json"]));
+    assert.deepEqual([resPrune.pruned.map((a) => a.id), resPrune.evictedIdle.map((a) => a.id).sort(), resPrune.active.length, resPrune.idle.length, resPrune.recentHandovers.length],
+      [["agent-working"], ["agent-fresh", "agent-working"], 0, 0, 2]);
+    assert.equal(JSON.parse(fs.readFileSync(agentsPath, "utf8")).agents.length, 0);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("tickets.mjs agents unregister removes idle agents, refuses working locks without --force, and logs events", () => {
+  const dir = mkTempDir("agents-unregister");
+  const passCmd = `\`"${process.execPath}" -e "process.exit(0)"\``;
+  try {
+    for (const t of ["Worker task", "Idle task"]) runCli(["add", "--cwd", dir, "--title", t, "--verify", passCmd]);
+    runCli(["claim", "T-001", "--cwd", dir, "--agent", "agent-worker"]);
+    runCli(["claim", "T-002", "--cwd", dir, "--agent", "agent-idle"]); runCli(["release", "T-002", "--cwd", dir, "--status", "OPEN"]);
+    const refused = JSON.parse(runCliExpectFail(["agents", "unregister", "agent-worker", "--cwd", dir, "--json"]).stdout);
+    assert.equal(refused.ok, false); assert.match(refused.error, /--force/);
+    assert.equal(JSON.parse(runCli(["agents", "--json", "unregister", "agent-idle", "--cwd", dir])).forced, false);
+    const forced = JSON.parse(runCli(["agents", "unregister", "--force", "agent-worker", "--reason", "manual cleanup", "--cwd", dir, "--json"]));
+    assert.equal(forced.ok && forced.forced, true);
+    assert.equal(JSON.parse(runCliExpectFail(["agents", "unregister", "ghost-bot", "--cwd", dir, "--json"]).stdout).notFound, true);
+    const persisted = JSON.parse(fs.readFileSync(path.join(dir, ".tickets", "agents.json"), "utf8"));
+    assert.deepEqual([persisted.agents.length, persisted.recent_handovers.length], [0, 1]);
+    const evts = fs.readFileSync(path.join(dir, ".tickets", "events.jsonl"), "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l)).filter((e) => e.type === "agent_unregister");
+    assert.deepEqual([evts.map((e) => e.agent_id), evts[1].summary], [["agent-idle", "agent-worker"], "manual cleanup"]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("tickets.mjs complete --unregister and release --unregister preserve handover history and remove ephemeral agents", () => {
+  const dir = mkTempDir("complete-release-unreg");
+  const passCmd = `\`"${process.execPath}" -e "process.exit(0)"\``;
+  try {
+    initGitRepo(dir);
+    for (const t of ["Complete ephemeral", "Release ephemeral", "Logged no-owner"]) runCli(["add", "--cwd", dir, "--title", t, "--verify", passCmd]);
+    runCli(["claim", "T-001", "--cwd", dir, "--agent", "ephemeral-done", "--session-id", "conv-done"]);
+    assert.equal(JSON.parse(runCli(["complete", "--unregister", "T-001", "--cwd", dir, "--json"])).unregistered, true);
+    runCli(["claim", "T-002", "--cwd", dir, "--agent", "ephemeral-rel", "--session-id", "conv-rel"]);
+    assert.equal(JSON.parse(runCli(["release", "--unregister", "T-002", "--cwd", dir, "--status", "PARKED", "--summary", "Paused", "--json"])).unregistered, true);
+    runCli(["log", "T-003", "--cwd", dir, "--agent", "logged-bot", "--summary", "Working without owner field"]);
+    assert.equal(JSON.parse(runCli(["complete", "T-003", "--cwd", dir, "--unregister", "--json"])).unregistered, true);
+    const persisted = JSON.parse(fs.readFileSync(path.join(dir, ".tickets", "agents.json"), "utf8"));
+    assert.equal(persisted.agents.length, 0);
+    assert.deepEqual(persisted.recent_handovers.map((h) => [h.agent_id, h.ticket_id, h.outcome_status]),
+      [["logged-bot", "T-003", "DONE"], ["ephemeral-rel", "T-002", "PARKED"], ["ephemeral-done", "T-001", "DONE"]]);
+    const evts = fs.readFileSync(path.join(dir, ".tickets", "events.jsonl"), "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l)).filter((e) => e.type === "agent_unregister");
+    assert.deepEqual(evts.map((e) => e.agent_id), ["ephemeral-done", "ephemeral-rel", "logged-bot"]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

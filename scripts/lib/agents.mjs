@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { loadConfig } from "./workspace.mjs";
 
 export const AGENT_PALETTE = [
   "#2563eb", // cobalt
@@ -227,7 +228,22 @@ function readJsonOrDefault(filePath, fallback) {
   }
 }
 
-export function loadAgentsRegistry(workspaceRoot, config) {
+export function isIdleAgentExpired(agent, ttlMin = 15, nowMs = Date.now()) {
+  if (!agent || agent.status !== "idle" || (agent.ticket_id != null && String(agent.ticket_id).trim() !== "")) return false;
+  const ttlMs = (typeof ttlMin === "number" && Number.isFinite(ttlMin) && ttlMin >= 0 ? ttlMin : 15) * 60_000;
+  const ts = Date.parse(agent.heartbeat_at || agent.last_seen || agent.updated_at || agent.started_at || "");
+  return !Number.isFinite(ts) || (ttlMs === 0 ? nowMs >= ts : nowMs - ts > ttlMs);
+}
+
+export function pruneExpiredIdleAgents(registry, ttlMin = 15, nowMs = Date.now()) {
+  if (!registry || !Array.isArray(registry.agents)) return [];
+  const evicted = [], kept = [];
+  for (const a of registry.agents) (isIdleAgentExpired(a, ttlMin, nowMs) ? evicted : kept).push(a);
+  if (evicted.length > 0) registry.agents = kept;
+  return evicted;
+}
+
+export function loadAgentsRegistry(workspaceRoot, config, { pruneIdle = true, nowMs = Date.now() } = {}) {
   const dir = getRuntimeDir(workspaceRoot, config);
   const filePath = path.join(dir, "agents.json");
   const data = readJsonOrDefault(filePath, {
@@ -238,16 +254,29 @@ export function loadAgentsRegistry(workspaceRoot, config) {
   });
   if (!Array.isArray(data.agents)) data.agents = [];
   if (!Array.isArray(data.recent_handovers)) data.recent_handovers = [];
+  if (pruneIdle) pruneExpiredIdleAgents(data, config?.agentIdleTtlMin ?? 15, nowMs);
   return data;
 }
 
-export function saveAgentsRegistry(workspaceRoot, config, registry) {
+export function saveAgentsRegistry(workspaceRoot, config, registry, { pruneIdle = true, nowMs = Date.now() } = {}) {
   const dir = ensureRuntimeDir(workspaceRoot, config);
   const filePath = path.join(dir, "agents.json");
+  if (pruneIdle) pruneExpiredIdleAgents(registry, config?.agentIdleTtlMin ?? 15, nowMs);
   registry.schema_version = 1;
   registry.updated_at = new Date().toISOString();
   writeJsonAtomic(filePath, registry);
   return filePath;
+}
+
+export function evictExpiredIdleAgents(workspaceRoot, config, nowMs = Date.now()) {
+  const dir = getRuntimeDir(workspaceRoot, config);
+  if (!fs.existsSync(path.join(dir, "agents.json"))) return [];
+  return withRuntimeLock(dir, () => {
+    const registry = loadAgentsRegistry(workspaceRoot, config, { pruneIdle: false });
+    const evicted = pruneExpiredIdleAgents(registry, config?.agentIdleTtlMin ?? 15, nowMs);
+    if (evicted.length > 0) saveAgentsRegistry(workspaceRoot, config, registry, { pruneIdle: false, nowMs });
+    return evicted;
+  });
 }
 
 export function appendEvent(workspaceRoot, config, event) {
@@ -486,6 +515,7 @@ export function releaseAgentTicket(
     outcomeStatus = "OPEN",
     summary = "",
     touchedFiles = [],
+    unregister = false,
   }
 ) {
   const dir = ensureRuntimeDir(workspaceRoot, config);
@@ -521,7 +551,10 @@ export function releaseAgentTicket(
     const explicitSessionId = typeof sessionId === "string" ? sessionId.trim() : "";
     const resolvedSessionId = resolveSessionId(explicitSessionId || entry?.session_id);
 
-    if (entry) {
+    const unregistered = Boolean(entry && unregister);
+    if (unregistered) {
+      registry.agents = registry.agents.filter((a) => a !== entry);
+    } else if (entry) {
       entry.status = "idle";
       entry.phase = "idle";
       entry.session_id = null;
@@ -551,7 +584,34 @@ export function releaseAgentTicket(
     }
 
     saveAgentsRegistry(workspaceRoot, config, registry);
-    return { agent: entry, identity: resolvedIdentity, handover };
+    return { agent: unregistered ? null : entry, unregistered, identity: resolvedIdentity, handover };
+  });
+}
+
+export function unregisterAgent(workspaceRoot, agentId, { force = false, reason = "", config = null } = {}) {
+  const cleanId = String(agentId || "").trim();
+  if (!cleanId) return { ok: false, error: "Agent ID is required." };
+  const cfg = config || loadConfig(workspaceRoot);
+  const dir = getRuntimeDir(workspaceRoot, cfg);
+  if (!fs.existsSync(path.join(dir, "agents.json"))) return { ok: false, notFound: true, error: `Agent ${cleanId} not found in registry.` };
+  return withRuntimeLock(dir, () => {
+    const registry = loadAgentsRegistry(workspaceRoot, cfg, { pruneIdle: false });
+    const idx = registry.agents.findIndex((a) => a.id === cleanId);
+    if (idx === -1) return { ok: false, notFound: true, error: `Agent ${cleanId} not found in registry.` };
+    const entry = registry.agents[idx];
+    const hasTicket = entry.ticket_id != null && String(entry.ticket_id).trim() !== "";
+    const isActive = entry.status !== "idle" || hasTicket;
+    if (isActive && !force) {
+      return { ok: false, conflict: entry, error: `Agent ${entry.id} is currently ${entry.status || "active"}${hasTicket ? ` on ${entry.ticket_id}` : ""}. Release/complete its ticket first or pass --force.` };
+    }
+    registry.agents.splice(idx, 1);
+    saveAgentsRegistry(workspaceRoot, cfg, registry);
+    appendEvent(workspaceRoot, cfg, {
+      type: "agent_unregister", agent_id: entry.id, agent_label: entry.label, agent_color: entry.color,
+      session_id: entry.session_id || undefined, ticket_id: entry.ticket_id || undefined,
+      summary: String(reason || "").trim() || `Unregistered agent ${entry.id}${force && isActive ? " (forced)" : ""}`,
+    });
+    return { ok: true, agent: entry, forced: Boolean(force && isActive) };
   });
 }
 
@@ -562,7 +622,7 @@ export function pruneStaleAgents(workspaceRoot, config) {
   const nowIso = new Date().toISOString();
 
   return withRuntimeLock(dir, () => {
-    const registry = loadAgentsRegistry(workspaceRoot, config);
+    const registry = loadAgentsRegistry(workspaceRoot, config, { pruneIdle: false });
     const pruned = [];
     for (const a of registry.agents) {
       if (a.status !== "idle" && isAgentStale(a, timeoutMin)) {
@@ -577,7 +637,7 @@ export function pruneStaleAgents(workspaceRoot, config) {
       }
     }
     if (pruned.length > 0) {
-      saveAgentsRegistry(workspaceRoot, config, registry);
+      saveAgentsRegistry(workspaceRoot, config, registry, { pruneIdle: false });
     }
     return pruned;
   });

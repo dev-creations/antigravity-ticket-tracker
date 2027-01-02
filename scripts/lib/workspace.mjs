@@ -7,6 +7,7 @@ const DEFAULT_CONFIG = {
   file: "Tickets.md",
   runtimeDir: ".tickets",
   agentLockTimeoutMin: 30,
+  agentIdleTtlMin: 15,
   sessionStartContext: true,
   stopReminder: true,
   requireCompleteProof: true,
@@ -141,6 +142,15 @@ function parseBoolEnv(name, fallback) {
   return fallback;
 }
 
+function parseNonNegativeNumber(raw, fallback) {
+  if (typeof raw === "number") return Number.isFinite(raw) && raw >= 0 ? raw : fallback;
+  if (typeof raw === "string" && raw.trim() !== "") {
+    const n = Number(raw.trim());
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  }
+  return fallback;
+}
+
 export function loadConfig(workspaceRoot) {
   const fileConfig = workspaceRoot
     ? safeReadJson(path.join(workspaceRoot, ".ticket-tracker.json")) || {}
@@ -151,6 +161,9 @@ export function loadConfig(workspaceRoot) {
       String(fileConfig.agentLockTimeoutMin ?? DEFAULT_CONFIG.agentLockTimeoutMin),
     10
   );
+  const fileIdleTtl = parseNonNegativeNumber(fileConfig.agentIdleTtlMin, DEFAULT_CONFIG.agentIdleTtlMin);
+  const envIdleTtl = process.env.TICKET_TRACKER_IDLE_TTL_MIN;
+  const agentIdleTtlMin = envIdleTtl ? parseNonNegativeNumber(envIdleTtl, fileIdleTtl) : fileIdleTtl;
 
   const merged = {
     file: process.env.TICKET_TRACKER_FILE || fileConfig.file || DEFAULT_CONFIG.file,
@@ -162,6 +175,7 @@ export function loadConfig(workspaceRoot) {
       Number.isFinite(parsedLockTimeout) && parsedLockTimeout > 0
         ? parsedLockTimeout
         : DEFAULT_CONFIG.agentLockTimeoutMin,
+    agentIdleTtlMin,
     sessionStartContext: parseBoolEnv(
       "TICKET_TRACKER_SESSION_START",
       fileConfig.sessionStartContext ?? DEFAULT_CONFIG.sessionStartContext

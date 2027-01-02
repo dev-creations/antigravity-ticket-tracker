@@ -96,7 +96,7 @@
 - **notes:** Completes the Software Factory skill suite in ticket-tracker.
 
 ## T-007 · Add idle agent TTL expiry and explicit agent unregister command
-- **status:** OPEN
+- **status:** DONE
 - **priority:** P1
 - **source:** session
 - **goal:** Auto-evict idle agents from .tickets/agents.json once inactive longer than agentIdleTtlMin (default 15 min) while preserving their history in recent_handovers, and support explicit deregistration via tickets.mjs agents unregister <id> and --unregister on complete/release.
@@ -104,4 +104,9 @@
 - **verify:** `node --test test/*.test.mjs && agy plugin validate --strict .`
 - **budget:** 30 min · diff <= 250 lines
 - **ref:** scripts/lib/agents.mjs · scripts/lib/workspace.mjs · scripts/tickets.mjs
-- **notes:** Pairs with Yanluo T-008: prevents ephemeral per-ticket subagents from piling up as permanent grey idle avatars.
+- **proof:** verified_by=tickets.mjs:complete · exit=0 · 23.2s · diff=+227/-21 · walkthrough=ok · review=PASS · 2027-01-02T05:10:09.650Z
+- **notes:** Added agentIdleTtlMin config (default 15, 0 = immediate expiry, env override), pruneExpiredIdleAgents/evictExpiredIdleAgents auto-eviction preserving active agents and recent_handovers, unregisterAgent + tickets.mjs agents unregister <id> [--force], BOOLEAN_FLAGS parseArgs guard, --unregister on complete/release, and 3 regression test suites (23/23 pass, strict plugin validation pass, independent review PASS).
+- **log:**
+  - `2027-01-02T04:55:29Z` · `agent-plugin-t007` · Implementing idle agent TTL expiry and explicit unregister command.
+  - `2027-01-02T05:10:09Z` · `agent-plugin-t007` · Walkthrough: Dogfooded agents on clean temp repo (no .tickets created), verified active-lock refusal without --force, release --unregister, complete --unregister, and TTL auto-eviction; 23/23 tests and strict plugin validation passed.
+  - `2027-01-02T05:10:09Z` · `agent-plugin-t007` · Added agentIdleTtlMin config (default 15, 0 = immediate expiry, env override), pruneExpiredIdleAgents/evictExpiredIdleAgents auto-eviction preserving active agents and recent_handovers, unregisterAgent + tickets.mjs agents unregister <id> [--force], BOOLEAN_FLAGS parseArgs guard, --unregister on complete/release, and 3 regression test suites (23/23 pass, strict plugin validation pass, independent review PASS).
