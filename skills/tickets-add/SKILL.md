@@ -19,7 +19,7 @@ Use the bundled zero-dependency Node.js CLI located at `../../scripts/tickets.mj
 
 1. **Check existing tickets first** to avoid duplicates:
    ```bash
-   node "<plugin-root>/scripts/tickets.mjs" list --cwd "<workspace-root>" --status OPEN,IN_PROGRESS,PARKED,NEEDS_DECISION
+   node "<plugin-root>/scripts/tickets.mjs" list --cwd "<workspace-root>" --status RESEARCH,NEEDS_DECISION,OPEN,IN_PROGRESS,PARKED
    ```
 2. **Shape each item with a clear Zielbild (`goal`) and 4 verification edges:**
    - `feature`: Optional `--feature <slug>` tying the ticket to a feature area.

@@ -16,6 +16,7 @@ export const AGENT_PALETTE = [
 
 export const VALID_PHASES = [
   "planning",
+  "researching",
   "implementing",
   "verifying",
   "reviewing",

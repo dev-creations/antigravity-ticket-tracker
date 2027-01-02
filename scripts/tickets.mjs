@@ -332,7 +332,7 @@ function cmdStatus(workspaceRoot, flags) {
   console.log(`Workspace: ${workspaceRoot}`);
   console.log(
     `Tickets (${exists ? path.basename(filePath) : "not created yet"}): ` +
-      `${counts.OPEN} OPEN · ${counts.IN_PROGRESS} IN_PROGRESS · ` +
+      `${counts.RESEARCH} RESEARCH · ${counts.OPEN} OPEN · ${counts.IN_PROGRESS} IN_PROGRESS · ` +
       `${counts.PARKED} PARKED · ${counts.NEEDS_DECISION} NEEDS_DECISION · ${counts.DONE} DONE`
   );
   if (activeAgents.length > 0 || pendingInbox.length > 0) {
@@ -401,7 +401,9 @@ function cmdList(workspaceRoot, flags) {
       }
     }
     if (
-      (t.fields.status === "PARKED" || t.fields.status === "NEEDS_DECISION") &&
+      (t.fields.status === "PARKED" ||
+        t.fields.status === "NEEDS_DECISION" ||
+        t.fields.status === "RESEARCH") &&
       t.fields.notes &&
       t.fields.notes !== "—"
     ) {
@@ -414,6 +416,26 @@ function cmdNext(workspaceRoot, flags) {
   const config = loadConfig(workspaceRoot);
   const filePath = getTicketsFilePath(workspaceRoot, config);
   const { doc } = loadTicketsFile(filePath);
+
+  if (flags.research) {
+    const researchTickets = sortTicketsForTriage(doc.tickets).filter(
+      (t) => t.fields.status === "RESEARCH"
+    );
+    const chosen = researchTickets[0] || null;
+    if (flags.json) {
+      printJson({ ticket: chosen });
+      return;
+    }
+    if (!chosen) {
+      console.log("No RESEARCH tickets in Tickets.md.");
+      return;
+    }
+    console.log(`${chosen.id} [RESEARCH] (${chosen.fields.priority}) · ${chosen.title}`);
+    console.log(`  goal:        ${getTicketGoal(chosen) || "—"}`);
+    if (chosen.fields.feature) console.log(`  feature:     ${chosen.fields.feature}`);
+    console.log(`  notes:       ${chosen.fields.notes || "—"}`);
+    return;
+  }
 
   const openTickets = sortTicketsForTriage(doc.tickets).filter(
     (t) => t.fields.status === "OPEN" && !hasOpenDecisions(t)
@@ -531,6 +553,8 @@ function cmdAdd(workspaceRoot, flags, multi) {
   fields.notes =
     typeof flags.notes === "string" && flags.notes.trim()
       ? flags.notes.trim()
+      : status === "RESEARCH"
+      ? "Needs empirical research (/tickets-research) before implementation."
       : hasVerify && !openDecisionExists
       ? "—"
       : "Needs clear goal/product decision or deterministic verify command before execution.";
@@ -604,7 +628,8 @@ function cmdClaim(workspaceRoot, args, flags) {
   }
 
   if (
-    (ticket.fields.status === "NEEDS_DECISION" || hasOpenDecisions(ticket)) &&
+    (ticket.fields.status === "NEEDS_DECISION" ||
+      (ticket.fields.status !== "RESEARCH" && hasOpenDecisions(ticket))) &&
     !flags.force
   ) {
     const msg =
@@ -616,7 +641,8 @@ function cmdClaim(workspaceRoot, args, flags) {
   }
 
   const scopePaths = normalizePathList(flags.scope || flags.files || "");
-  const phase = typeof flags.phase === "string" ? flags.phase.trim() : "implementing";
+  const defaultPhase = ticket.fields.status === "RESEARCH" ? "researching" : "implementing";
+  const phase = typeof flags.phase === "string" ? flags.phase.trim() : defaultPhase;
   const sessionId = resolveSessionId(flags["session-id"]);
   const summary =
     typeof flags.summary === "string" && flags.summary.trim()
@@ -719,7 +745,7 @@ function cmdClaim(workspaceRoot, args, flags) {
   }
 }
 
-function cmdRelease(workspaceRoot, args, flags) {
+function cmdRelease(workspaceRoot, args, flags, multi) {
   const id = (args[0] || "").trim().toUpperCase();
   if (!id) {
     console.error("Error: ticket ID (e.g. T-001) is required.");
@@ -740,7 +766,13 @@ function cmdRelease(workspaceRoot, args, flags) {
     process.exit(1);
   }
 
-  const nextStatus = normalizeStatus(flags.status || "OPEN", "OPEN");
+  const newDecisions = collectDecisionInputs(flags, multi, ticket.title);
+  const addsOpenDecision = newDecisions.some((d) => d.state === "open");
+  const nextStatus = flags.status
+    ? normalizeStatus(flags.status, "OPEN")
+    : addsOpenDecision
+    ? "NEEDS_DECISION"
+    : "OPEN";
   if (nextStatus === "DONE") {
     console.error(
       `Error: Use \`tickets.mjs complete ${ticket.id}\` to mark a ticket DONE.`
@@ -783,8 +815,13 @@ function cmdRelease(workspaceRoot, args, flags) {
 
   ticket.fields.status = nextStatus;
   delete ticket.fields.owner;
-  if (typeof flags.notes === "string" && flags.notes.trim()) {
-    ticket.fields.notes = flags.notes.trim();
+  for (const key of ["feature", "goal", "constraints", "forbid_paths", "verify", "budget", "notes", "ref"]) {
+    if (typeof flags[key] === "string" && flags[key].trim()) {
+      ticket.fields[key] = flags[key].trim();
+    }
+  }
+  if (newDecisions.length > 0) {
+    ticket.decisions = [...(ticket.decisions || []), ...newDecisions];
   }
   ticket.logs = Array.isArray(ticket.logs) ? ticket.logs : [];
   ticket.logs.push(
@@ -1958,8 +1995,8 @@ function printHelp() {
 
 Commands:
   status [--cwd <dir>] [--json]
-  list [--cwd <dir>] [--status OPEN,PARKED,...] [--json]
-  next [--cwd <dir>] [--json]
+  list [--cwd <dir>] [--status RESEARCH,NEEDS_DECISION,OPEN,PARKED,...] [--json]
+  next [--research] [--cwd <dir>] [--json]
   add --title <text> [--feature <slug>] [--goal <text>] [--outcome <text>]
       [--decisions <q1 ;; q2>] [--question <text>] [--options <A | B>]
       [--constraints <text>] [--forbid_paths <paths>] [--verify <cmd>] [--budget <text>]
@@ -1971,7 +2008,8 @@ Commands:
       [--files <paths>] [--painpoint <text>] [--painpoint-verify <cmd>]
       [--painpoint-title <text>] [--painpoint-priority P0..P3] [--derive-decision]
       [--cwd <dir>] [--json]
-  release <T-NNN> [--agent <id>] [--session-id <id>] [--status OPEN|PARKED|NEEDS_DECISION]
+  release <T-NNN> [--agent <id>] [--session-id <id>] [--status RESEARCH|OPEN|PARKED|NEEDS_DECISION]
+      [--feature <slug>] [--goal <text>] [--verify <cmd>] [--question <text>] [--options <A | B>]
       [--summary <text>] [--painpoint <text>] [--notes <text>] [--files <paths>]
       [--cwd <dir>] [--json]
   decide <T-NNN> --answer <text> [--question <substr>] [--verify <cmd>] [--goal <text>]
@@ -2011,7 +2049,7 @@ switch (command) {
     cmdClaim(workspaceRoot, args, flags);
     break;
   case "release":
-    cmdRelease(workspaceRoot, args, flags);
+    cmdRelease(workspaceRoot, args, flags, multi);
     break;
   case "log":
     cmdLog(workspaceRoot, args, flags);

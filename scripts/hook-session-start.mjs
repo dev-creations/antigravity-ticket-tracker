@@ -56,8 +56,9 @@ function main() {
   if (exists) {
     const counts = countByStatus(doc.tickets);
     const fileName = path.basename(ticketsPath);
+    const researchPart = counts.RESEARCH > 0 ? `${counts.RESEARCH} RESEARCH, ` : "";
     lines.push(
-      `[ticket-tracker] ${fileName}: ${counts.OPEN} OPEN, ${counts.IN_PROGRESS} IN_PROGRESS, ` +
+      `[ticket-tracker] ${fileName}: ${researchPart}${counts.OPEN} OPEN, ${counts.IN_PROGRESS} IN_PROGRESS, ` +
         `${counts.PARKED} PARKED, ${counts.NEEDS_DECISION} NEEDS_DECISION, ${counts.DONE} DONE` +
         (pendingInbox.length > 0 ? ` · ${pendingInbox.length} pending painpoint(s) in inbox.` : ".")
     );

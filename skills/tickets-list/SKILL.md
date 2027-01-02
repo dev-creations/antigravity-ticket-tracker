@@ -1,11 +1,11 @@
 ---
 name: tickets-list
 description: >-
-  List, filter, and triage open, in-progress, parked, and decision-needed
-  tickets from the active project's Tickets.md, including active multi-agent
-  locks, pending painpoint inbox proposals, and optional Yanluo verification
-  status when present. Use when the user asks what is open, what to work on
-  next, or wants a ticket overview.
+  List, filter, and triage research, decision-needed, parked, in-progress, and
+  open tickets from the active project's Tickets.md, including active
+  multi-agent locks, pending painpoint inbox proposals, and optional Yanluo
+  verification status when present. Use when the user asks what is open, what
+  to work on next, or wants a ticket overview.
 ---
 
 # List & Triage `Tickets.md`
@@ -23,7 +23,7 @@ node "<plugin-root>/scripts/tickets.mjs" status --cwd "<workspace-root>" --json
 For filtered listing or active agent details:
 
 ```bash
-node "<plugin-root>/scripts/tickets.mjs" list --cwd "<workspace-root>" --status NEEDS_DECISION,PARKED,IN_PROGRESS,OPEN
+node "<plugin-root>/scripts/tickets.mjs" list --cwd "<workspace-root>" --status NEEDS_DECISION,RESEARCH,PARKED,IN_PROGRESS,OPEN
 node "<plugin-root>/scripts/tickets.mjs" agents --cwd "<workspace-root>" --json
 node "<plugin-root>/scripts/tickets.mjs" inbox list --cwd "<workspace-root>" --json
 ```
@@ -32,7 +32,7 @@ node "<plugin-root>/scripts/tickets.mjs" inbox list --cwd "<workspace-root>" --j
 
 Present the summary in high-signal decision order (keep it brief):
 
-1. **Decisions needed (`NEEDS_DECISION`) & Parked (`PARKED`):** Highlight first because they wait on human product decisions — list open `[open?]` decisions or `notes`.
+1. **Decisions needed (`NEEDS_DECISION`), Research (`RESEARCH`), & Parked (`PARKED`):** Highlight `NEEDS_DECISION` and `PARKED` items awaiting human decisions (`[open?]` / `notes`), plus `RESEARCH` tickets queued for empirical investigation (`/tickets-research` or `tickets.mjs next --research`).
 2. **Active Agents & In Progress (`IN_PROGRESS`):** Show who owns each locked ticket (`owner`), current phase, claimed paths, any overlap warnings, and latest worklog line.
 3. **Open Queue (`OPEN`):** Sorted by priority (`P0` → `P3`), showing `ID`, title, `goal`, and `verify` command.
 4. **Painpoint Inbox (if `inbox.pendingCount > 0`):** List pending painpoints awaiting promotion (`tickets.mjs inbox approve PP-NNN`) or dismissal.

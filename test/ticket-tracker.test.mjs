@@ -127,6 +127,7 @@ Custom note line.
   assert.equal(nextTicketId(doc.tickets), "T-003");
   assert.deepEqual(countByStatus(doc.tickets), {
     total: 2,
+    RESEARCH: 0,
     OPEN: 0,
     IN_PROGRESS: 0,
     PARKED: 1,
@@ -1242,6 +1243,96 @@ test("session_id persists across lifecycle, isolates sibling Stop hooks, and gua
     assert.equal(envClaim.agent.session_id, "conv-env-9");
     const envRel = JSON.parse(runCli(["release", "T-003", "--cwd", dir, "--agent", "agent-env", "--status", "OPEN", "--json"], cleanEnv));
     assert.equal(envRel.handover.session_id, "conv-env-9");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("RESEARCH status round-trips, sorts in triage order, supports next --research, claim/release, and SessionStart", () => {
+  const sample = `# Tickets
+
+## T-001 · Done item
+- **status:** DONE
+- **priority:** P0
+
+## T-002 · Open item
+- **status:** OPEN
+- **priority:** P0
+
+## T-003 · Research item
+- **status:** RESEARCH
+- **priority:** P2
+- **feature:** auth-tokens
+- **goal:** Investigate refresh token rotation constraints.
+
+## T-004 · Parked item
+- **status:** PARKED
+- **priority:** P1
+
+## T-005 · Decision item
+- **status:** NEEDS_DECISION
+- **priority:** P3
+`;
+  const doc = parseTicketsMarkdown(sample);
+  assert.deepEqual(countByStatus(doc.tickets), {
+    total: 5,
+    RESEARCH: 1,
+    OPEN: 1,
+    IN_PROGRESS: 0,
+    PARKED: 1,
+    NEEDS_DECISION: 1,
+    DONE: 1,
+  });
+  assert.deepEqual(
+    sortTicketsForTriage(doc.tickets).map((t) => t.fields.status),
+    ["NEEDS_DECISION", "RESEARCH", "PARKED", "OPEN", "DONE"]
+  );
+  const reparsed = parseTicketsMarkdown(serializeTicketsMarkdown(doc));
+  assert.equal(reparsed.tickets.find((t) => t.id === "T-003").fields.status, "RESEARCH");
+
+  const dir = mkTempDir("research-flow");
+  const passCmd = `\`"${process.execPath}" -e "process.exit(0)"\``;
+  try {
+    initGitRepo(dir);
+    runCli(["add", "--cwd", dir, "--title", "Open implementation task", "--priority", "P2", "--verify", passCmd]);
+    runCli(["add", "--cwd", dir, "--title", "Research low-priority API", "--status", "RESEARCH", "--priority", "P2"]);
+    runCli(["add", "--cwd", dir, "--title", "Research high-priority auth flow", "--status", "RESEARCH", "--priority", "P0", "--feature", "auth"]);
+
+    // Default `next` picks OPEN; `next --research` picks highest-priority RESEARCH (T-003)
+    assert.equal(JSON.parse(runCli(["next", "--cwd", dir, "--json"])).ticket.id, "T-001");
+    assert.equal(JSON.parse(runCli(["next", "--research", "--cwd", dir, "--json"])).ticket.id, "T-003");
+    assert.match(runCli(["status", "--cwd", dir]), /2 RESEARCH · 1 OPEN/);
+
+    // SessionStart surfaces RESEARCH count and top RESEARCH item
+    const startMsg = runHook(HOOK_START, { workspacePaths: [dir], cwd: dir }).injectSteps[0].systemMessage.systemMessage;
+    assert.match(startMsg, /2 RESEARCH, 1 OPEN/);
+    assert.match(startMsg, /T-003 \[RESEARCH\/P0\]/);
+
+    // Claiming RESEARCH defaults phase to `researching` and allows releasing back to RESEARCH
+    const claimed = JSON.parse(runCli(["claim", "T-003", "--cwd", dir, "--agent", "agent-researcher", "--session-id", "conv-res-1", "--json"]));
+    assert.equal(claimed.ok, true);
+    assert.equal(claimed.ticket.fields.status, "IN_PROGRESS");
+    assert.equal(claimed.agent.phase, "researching");
+    assert.match(claimed.ticket.fields.owner, /phase: researching/);
+
+    const relBack = JSON.parse(runCli(["release", "T-003", "--cwd", dir, "--agent", "agent-researcher", "--status", "RESEARCH", "--summary", "Paused after doc review.", "--json"]));
+    assert.equal(relBack.ticket.fields.status, "RESEARCH");
+    assert.equal(relBack.ticket.fields.owner, undefined);
+
+    // Re-claim with `--phase planning` and promote to OPEN with concrete verify
+    const claimedPlan = JSON.parse(runCli(["claim", "T-003", "--cwd", dir, "--agent", "agent-researcher", "--phase", "planning", "--json"]));
+    assert.equal(claimedPlan.agent.phase, "planning");
+    const promotedOpen = JSON.parse(runCli(["release", "T-003", "--cwd", dir, "--agent", "agent-researcher", "--status", "OPEN", "--goal", "Rotate refresh tokens on use.", "--verify", passCmd, "--summary", "Research done; promoted to OPEN.", "--json"]));
+    assert.equal(promotedOpen.ticket.fields.status, "OPEN");
+    assert.equal(promotedOpen.ticket.fields.verify, passCmd);
+
+    // Claim T-002 and release with --question/--options (without --status) -> auto-promotes to NEEDS_DECISION
+    runCli(["claim", "T-002", "--cwd", dir, "--agent", "agent-researcher", "--phase", "researching"]);
+    const promotedDec = JSON.parse(runCli(["release", "T-002", "--cwd", dir, "--agent", "agent-researcher", "--question", "Which token TTL?", "--options", "15m | 1h", "--summary", "Needs product choice.", "--json"]));
+    assert.equal(promotedDec.ticket.fields.status, "NEEDS_DECISION");
+    assert.equal(promotedDec.handover.outcome_status, "NEEDS_DECISION");
+    assert.equal(promotedDec.ticket.decisions[0].question, "Which token TTL? (Options: 15m / 1h)");
+    assert.equal(JSON.parse(runCli(["next", "--research", "--cwd", dir, "--json"])).ticket, null);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

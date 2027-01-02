@@ -183,7 +183,7 @@ function main() {
       reasons.push(
         `Ticket(s) ${ids} are still marked IN_PROGRESS (locked) in ${ticketsFileName}. ` +
           `Log your work via \`tickets.mjs log <ID>\` and close via \`tickets.mjs complete <ID>\` ` +
-          `(or release/park via \`tickets.mjs release <ID> --status PARKED|OPEN\`) before stopping.`
+          `(or release/park via \`tickets.mjs release <ID> --status PARKED|RESEARCH|OPEN\`) before stopping.`
       );
     } else if (
       git.changedFiles.length > 0 &&

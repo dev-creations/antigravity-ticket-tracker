@@ -1,10 +1,11 @@
 import fs from "node:fs";
 
 export const VALID_STATUSES = [
+  "RESEARCH",
+  "NEEDS_DECISION",
   "OPEN",
   "IN_PROGRESS",
   "PARKED",
-  "NEEDS_DECISION",
   "DONE",
 ];
 
@@ -34,7 +35,7 @@ export const DEFAULT_HEADER = [
   "# Tickets",
   "",
   "> Managed by Antigravity `ticket-tracker`. Keep tickets small, verifiable, and bounded.",
-  "> Status values: `OPEN` | `IN_PROGRESS` | `PARKED` | `NEEDS_DECISION` | `DONE`",
+  "> Status values: `RESEARCH` | `NEEDS_DECISION` | `OPEN` | `IN_PROGRESS` | `PARKED` | `DONE`",
   "",
 ].join("\n");
 
@@ -383,6 +384,7 @@ export function nextTicketId(tickets) {
 export function countByStatus(tickets) {
   const counts = {
     total: tickets.length,
+    RESEARCH: 0,
     OPEN: 0,
     IN_PROGRESS: 0,
     PARKED: 0,
@@ -398,10 +400,11 @@ export function countByStatus(tickets) {
 
 const STATUS_RANK = {
   NEEDS_DECISION: 0,
-  PARKED: 1,
-  IN_PROGRESS: 2,
-  OPEN: 3,
-  DONE: 4,
+  RESEARCH: 1,
+  PARKED: 2,
+  IN_PROGRESS: 3,
+  OPEN: 4,
+  DONE: 5,
 };
 
 const PRIORITY_RANK = {

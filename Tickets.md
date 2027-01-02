@@ -35,7 +35,7 @@
   - `2027-01-02T04:20:57Z` · `agent-plugin-t002` · Added feature field ordering/CLI support, session_id tracking across locks/handovers/events with sibling-isolated Stop hook, strict NEEDS_DECISION quality guards on inbox approve & add, docs updates, and regression tests (14/14 pass, strict plugin validation pass, independent P0 review PASS).
 
 ## T-003 · Add RESEARCH status column and dedicated Research Agent skill (/tickets-research)
-- **status:** OPEN
+- **status:** DONE
 - **priority:** P1
 - **source:** session
 - **goal:** Add RESEARCH as a first-class ticket status across parser, CLI, triage sorting, and hooks, plus a new skills/tickets-research/SKILL.md instructing orchestrators to spawn a dedicated high-reasoning Research Agent checking Product.md, Principles.md, code, and primary sources before promoting to OPEN or structured NEEDS_DECISION.
@@ -43,7 +43,12 @@
 - **verify:** `node --test test/*.test.mjs && agy plugin validate --strict .`
 - **budget:** 45 min · diff <= 350 lines
 - **ref:** scripts/lib/parser.mjs · scripts/tickets.mjs · skills/tickets-research/SKILL.md · rules/AGENTS.md
-- **notes:** Implements the Research column workflow inspired by @poteto Empirical Research.
+- **proof:** verified_by=tickets.mjs:complete · exit=0 · 13.6s · diff=+165/-31 · review=PASS · 2027-01-02T04:29:17.340Z
+- **notes:** Added RESEARCH first-class status across parser, agents (researching phase), CLI (status/list/next --research/claim/release), SessionStart & Stop hooks, created anti-slop skills/tickets-research/SKILL.md, updated skills/tickets-list, skills/tickets-add, and rules/AGENTS.md, and added regression tests (15/15 pass, strict plugin validation pass, independent P1 review PASS).
+- **log:**
+  - `2027-01-02T04:22:21Z` · `agent-plugin-t003` · Claimed T-003 to add RESEARCH status and /tickets-research skill.
+  - `2027-01-02T04:24:36Z` · `agent-plugin-t003` · Added RESEARCH status across parser/agents/CLI/SessionStart, created skills/tickets-research/SKILL.md, updated docs, and added tests (15/15 pass, strict validation pass).
+  - `2027-01-02T04:29:17Z` · `agent-plugin-t003` · Added RESEARCH first-class status across parser, agents (researching phase), CLI (status/list/next --research/claim/release), SessionStart & Stop hooks, created anti-slop skills/tickets-research/SKILL.md, updated skills/tickets-list, skills/tickets-add, and rules/AGENTS.md, and added regression tests (15/15 pass, strict plugin validation pass, independent P1 review PASS).
 
 ## T-004 · Enforce mandatory walkthrough, UI screenshot proof, and anti-slop gates in complete
 - **status:** OPEN
