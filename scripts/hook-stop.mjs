@@ -12,6 +12,7 @@ import {
 import {
   hasConcreteVerify,
   loadTicketsFile,
+  parseOwnerField,
   parseTicketsMarkdown,
 } from "./lib/parser.mjs";
 import {
@@ -164,8 +165,17 @@ function main() {
 
   // 5. Ticket hygiene checks (low-noise).
   if (config.stopReminder) {
+    const turnSessionId =
+      [payload.conversationId, payload.sessionId]
+        .find((v) => typeof v === "string" && v.trim())
+        ?.trim() || null;
     const inProgress = exists
-      ? doc.tickets.filter((t) => t.fields.status === "IN_PROGRESS")
+      ? doc.tickets.filter((t) => {
+          if (t.fields.status !== "IN_PROGRESS") return false;
+          if (!turnSessionId) return true;
+          const ownerSession = parseOwnerField(t.fields.owner)?.sessionId || null;
+          return !ownerSession || ownerSession === turnSessionId;
+        })
       : [];
 
     if (inProgress.length > 0) {

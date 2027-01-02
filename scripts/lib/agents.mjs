@@ -106,6 +106,19 @@ function defaultLabelForAgentId(agentId) {
     .join(" ");
 }
 
+export function resolveSessionId(explicit) {
+  for (const candidate of [
+    explicit,
+    process.env.TICKET_TRACKER_SESSION_ID,
+    process.env.AGY_CONVERSATION_ID,
+  ]) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  return null;
+}
+
 export function resolveAgentIdentity({ id, agent, label, color } = {}) {
   const rawId =
     (typeof agent === "string" && agent.trim()) ||
@@ -278,6 +291,7 @@ export function claimAgentTicket(
     agent,
     label,
     color,
+    sessionId = null,
     ticketId,
     ticketTitle,
     phase = "implementing",
@@ -289,6 +303,7 @@ export function claimAgentTicket(
   const dir = ensureRuntimeDir(workspaceRoot, config);
   const timeoutMin = config?.agentLockTimeoutMin ?? 30;
   const identity = resolveAgentIdentity({ agent, label, color });
+  const resolvedSessionId = resolveSessionId(sessionId);
   const normPhase = VALID_PHASES.includes(String(phase).toLowerCase())
     ? String(phase).toLowerCase()
     : "implementing";
@@ -321,6 +336,7 @@ export function claimAgentTicket(
       holder.ticket_id = null;
       holder.ticket_title = null;
       holder.phase = "idle";
+      holder.session_id = null;
       holder.claimed_paths = [];
       holder.heartbeat_at = nowIso;
     }
@@ -331,6 +347,7 @@ export function claimAgentTicket(
         id: identity.id,
         label: identity.label,
         color: identity.color,
+        session_id: resolvedSessionId,
         status: "working",
         ticket_id: upperId,
         ticket_title: ticketTitle || "",
@@ -345,6 +362,7 @@ export function claimAgentTicket(
     } else {
       entry.label = identity.label;
       entry.color = identity.color;
+      entry.session_id = resolvedSessionId;
       entry.status = normPhase === "blocked" ? "blocked" : "working";
       entry.ticket_id = upperId;
       entry.ticket_title = ticketTitle || entry.ticket_title || "";
@@ -393,6 +411,7 @@ export function heartbeatAgent(
     agent,
     label,
     color,
+    sessionId = null,
     ticketId,
     ticketTitle,
     phase,
@@ -402,6 +421,7 @@ export function heartbeatAgent(
 ) {
   const dir = ensureRuntimeDir(workspaceRoot, config);
   const identity = resolveAgentIdentity({ agent, label, color });
+  const explicitSessionId = typeof sessionId === "string" ? sessionId.trim() : "";
   const files = normalizePathList(touchedFiles);
   const nowIso = new Date().toISOString();
 
@@ -414,6 +434,7 @@ export function heartbeatAgent(
         id: identity.id,
         label: identity.label,
         color: identity.color,
+        session_id: resolveSessionId(explicitSessionId),
         status: "working",
         ticket_id: upperId,
         ticket_title: ticketTitle || "",
@@ -428,6 +449,8 @@ export function heartbeatAgent(
     } else {
       entry.label = identity.label;
       entry.color = identity.color;
+      if (explicitSessionId) entry.session_id = explicitSessionId;
+      else if (!entry.session_id) entry.session_id = resolveSessionId();
       if (upperId) entry.ticket_id = upperId;
       if (ticketTitle) entry.ticket_title = ticketTitle;
       if (phase && VALID_PHASES.includes(phase)) {
@@ -456,6 +479,7 @@ export function releaseAgentTicket(
     agent,
     label,
     color,
+    sessionId = null,
     ticketId,
     ticketTitle,
     outcomeStatus = "OPEN",
@@ -493,10 +517,13 @@ export function releaseAgentTicket(
     const resolvedIdentity = entry
       ? { id: entry.id, label: entry.label, color: entry.color }
       : identity || resolveAgentIdentity();
+    const explicitSessionId = typeof sessionId === "string" ? sessionId.trim() : "";
+    const resolvedSessionId = resolveSessionId(explicitSessionId || entry?.session_id);
 
     if (entry) {
       entry.status = "idle";
       entry.phase = "idle";
+      entry.session_id = null;
       entry.ticket_id = null;
       entry.ticket_title = null;
       entry.claimed_paths = [];
@@ -510,6 +537,7 @@ export function releaseAgentTicket(
         agent_id: resolvedIdentity.id,
         agent_label: resolvedIdentity.label,
         agent_color: resolvedIdentity.color,
+        session_id: resolvedSessionId,
         ticket_id: upperId,
         ticket_title: ticketTitle || "",
         outcome_status: outcomeStatus,
@@ -540,6 +568,7 @@ export function pruneStaleAgents(workspaceRoot, config) {
         pruned.push({ id: a.id, ticket_id: a.ticket_id });
         a.status = "idle";
         a.phase = "idle";
+        a.session_id = null;
         a.ticket_id = null;
         a.ticket_title = null;
         a.claimed_paths = [];

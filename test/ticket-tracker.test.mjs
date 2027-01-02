@@ -7,7 +7,9 @@ import { execFileSync } from "node:child_process";
 
 import {
   countByStatus,
+  formatOwnerField,
   nextTicketId,
+  parseOwnerField,
   parseTicketsMarkdown,
   serializeTicketsMarkdown,
   sortTicketsForTriage,
@@ -1144,6 +1146,102 @@ test("painpoint inbox preserves resolved agent_id and keeps filenames/versions i
       loggedTicket.derived.ticket.title,
       "Bump build-bundle.mjs target to v0.3.0"
     );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parser round-trips feature field and owner session_id", () => {
+  const ownerText = formatOwnerField({
+    id: "agent-1",
+    lockedAt: "2027-01-01T21:15Z",
+    phase: "implementing",
+    sessionId: "conv-abc123",
+  });
+  assert.equal(ownerText, "agent-1 (locked: 2027-01-01T21:15Z · phase: implementing · session: conv-abc123)");
+  assert.deepEqual(parseOwnerField(ownerText), {
+    id: "agent-1",
+    lockedAt: "2027-01-01T21:15Z",
+    phase: "implementing",
+    sessionId: "conv-abc123",
+  });
+  assert.equal(parseOwnerField("agent-legacy (locked: 2027-01-01T21:15Z · phase: verifying)").sessionId, null);
+
+  const raw = `# Tickets\n\n## T-001 · Track feature and session\n- **status:** IN_PROGRESS\n- **priority:** P0\n- **source:** session\n- **owner:** ${ownerText}\n- **derived_from:** T-000\n- **feature:** multi-agent-locks\n- **goal:** Round-trip feature and session metadata.\n`;
+  const doc = parseTicketsMarkdown(raw);
+  assert.equal(doc.tickets[0].fields.feature, "multi-agent-locks");
+  const out = serializeTicketsMarkdown(doc);
+  assert.ok(out.indexOf("- **derived_from:**") < out.indexOf("- **feature:**"));
+  assert.ok(out.indexOf("- **feature:**") < out.indexOf("- **goal:**"));
+  const reparsed = parseTicketsMarkdown(out);
+  assert.equal(reparsed.tickets[0].fields.feature, "multi-agent-locks");
+  assert.equal(parseOwnerField(reparsed.tickets[0].fields.owner).sessionId, "conv-abc123");
+});
+
+test("session_id persists across lifecycle, isolates sibling Stop hooks, and guards NEEDS_DECISION quality", () => {
+  const dir = mkTempDir("session-and-guards");
+  const passCmd = `\`"${process.execPath}" -e "process.exit(0)"\``;
+  const cleanEnv = { TICKET_TRACKER_SESSION_ID: "", AGY_CONVERSATION_ID: "" };
+  try {
+    initGitRepo(dir);
+    const added = JSON.parse(runCli(["add", "--cwd", dir, "--title", "Add session tracking", "--feature", "agent-sessions", "--verify", passCmd, "--json"], cleanEnv));
+    assert.equal(added.ticket.fields.feature, "agent-sessions");
+    runCli(["update", "T-001", "--cwd", dir, "--feature", "sessions-v2"], cleanEnv);
+    assert.equal(JSON.parse(runCli(["status", "--cwd", dir, "--json"], cleanEnv)).active[0].feature, "sessions-v2");
+
+    const addDec = JSON.parse(runCli(["add", "--cwd", dir, "--title", "Choose cache store", "--status", "NEEDS_DECISION", "--question", "Which cache backend?", "--options", "Redis | SQLite", "--json"], cleanEnv));
+    assert.equal(addDec.ticket.decisions[0].question, "Which cache backend? (Options: Redis / SQLite)");
+
+    const claimed = JSON.parse(runCli(["claim", "T-001", "--cwd", dir, "--agent", "agent-a", "--session-id", "conv-123", "--scope", "scripts/", "--json"], cleanEnv));
+    assert.equal(claimed.agent.session_id, "conv-123");
+    assert.match(claimed.ticket.fields.owner, /session: conv-123/);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, ".tickets", "agents.json"), "utf8")).agents[0].session_id, "conv-123");
+    const events = fs.readFileSync(path.join(dir, ".tickets", "events.jsonl"), "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(events.at(-1).session_id, "conv-123");
+    assert.match(runCli(["agents", "--cwd", dir], cleanEnv), /session: conv-123/);
+    assert.match(runHook(HOOK_START, { workspacePaths: [dir], cwd: dir }, cleanEnv).injectSteps[0].systemMessage.systemMessage, /session: conv-123/);
+
+    // Stop hook: sibling session is NOT blocked; owning session and no-session turns ARE blocked
+    assert.deepEqual(runHook(HOOK_STOP, { workspacePaths: [dir], conversationId: "conv-other", terminationReason: "NO_TOOL_CALL", continuationActive: false }, cleanEnv), {});
+    const ownerStop = runHook(HOOK_STOP, { workspacePaths: [dir], conversationId: "conv-123", terminationReason: "NO_TOOL_CALL", continuationActive: false }, cleanEnv);
+    assert.equal(ownerStop.decision, "continue");
+    assert.match(ownerStop.reason, /T-001/);
+    assert.equal(runHook(HOOK_STOP, { workspacePaths: [dir], terminationReason: "NO_TOOL_CALL", continuationActive: false }, cleanEnv).decision, "continue");
+
+    // Legacy IN_PROGRESS lock without session still blocks any session
+    runCli(["add", "--cwd", dir, "--title", "Legacy lock", "--verify", passCmd, "--status", "IN_PROGRESS"], cleanEnv);
+    const legacyStop = runHook(HOOK_STOP, { workspacePaths: [dir], conversationId: "conv-other", terminationReason: "NO_TOOL_CALL", continuationActive: false }, cleanEnv);
+    assert.equal(legacyStop.decision, "continue");
+    assert.match(legacyStop.reason, /T-003/);
+    assert.doesNotMatch(legacyStop.reason, /T-001/);
+    runCli(["update", "T-003", "--cwd", dir, "--status", "OPEN"], cleanEnv);
+
+    // Log preserves claimed session_id even under a different ambient env var
+    const logged = JSON.parse(runCli(["log", "T-001", "--cwd", dir, "--agent", "agent-a", "--summary", "Audited config.", "--painpoint", "Config overrides can live in multiple files.", "--json"], { TICKET_TRACKER_SESSION_ID: "conv-other-env", AGY_CONVERSATION_ID: "" }));
+    assert.equal(logged.agent.session_id, "conv-123");
+    runCliExpectFail(["inbox", "approve", "PP-001", "--cwd", dir, "--json"], cleanEnv);
+    runCliExpectFail(["inbox", "approve", "PP-001", "--cwd", dir, "--status", "OPEN", "--json"], cleanEnv);
+
+    const promoted = JSON.parse(runCli(["inbox", "approve", "PP-001", "--cwd", dir, "--feature", "config-schema", "--question", "[open?] Where should overrides live?", "--options", "yanluo.config.json | separate fixtures.json", "--json"], cleanEnv));
+    assert.equal(promoted.ticket.fields.status, "NEEDS_DECISION");
+    assert.equal(promoted.ticket.fields.feature, "config-schema");
+    assert.equal(promoted.ticket.decisions[0].question, "Where should overrides live? (Options: yanluo.config.json / separate fixtures.json)");
+    assert.doesNotMatch(promoted.ticket.decisions[0].question, /Clarify target state & verify command/i);
+
+    runCli(["log", "T-001", "--cwd", dir, "--agent", "agent-a", "--summary", "Checked bundler.", "--painpoint", "Split bundler helpers into a shared module.", "--json"], cleanEnv);
+    const openPromoted = JSON.parse(runCli(["inbox", "approve", "PP-002", "--cwd", dir, "--verify", passCmd, "--feature", "bundler", "--json"], cleanEnv));
+    assert.equal(openPromoted.ticket.fields.status, "OPEN");
+    assert.equal(openPromoted.ticket.fields.feature, "bundler");
+    assert.equal(openPromoted.ticket.decisions.length, 0);
+
+    // Complete preserves session_id in handover; env fallback skips whitespace-only values
+    assert.equal(JSON.parse(runCli(["complete", "T-001", "--cwd", dir, "--agent", "agent-a", "--json"], cleanEnv)).ok, true);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(dir, ".tickets", "agents.json"), "utf8")).recent_handovers[0].session_id, "conv-123");
+
+    const envClaim = JSON.parse(runCli(["claim", "T-003", "--cwd", dir, "--agent", "agent-env", "--json"], { TICKET_TRACKER_SESSION_ID: "   ", AGY_CONVERSATION_ID: "conv-env-9" }));
+    assert.equal(envClaim.agent.session_id, "conv-env-9");
+    const envRel = JSON.parse(runCli(["release", "T-003", "--cwd", dir, "--agent", "agent-env", "--status", "OPEN", "--json"], cleanEnv));
+    assert.equal(envRel.handover.session_id, "conv-env-9");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

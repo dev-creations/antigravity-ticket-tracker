@@ -56,6 +56,7 @@ import {
   readRecentEvents,
   releaseAgentTicket,
   resolveAgentIdentity,
+  resolveSessionId,
   updateInboxItem,
 } from "./lib/agents.mjs";
 
@@ -105,7 +106,16 @@ function isConcreteVerifyValue(val) {
   );
 }
 
-function collectDecisionInputs(flags, multi) {
+function formatOptionsSuffix(raw) {
+  if (typeof raw !== "string" || !raw.trim()) return "";
+  const parts = raw
+    .split(/\s*\|\s*|\s*;;\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return parts.length > 0 ? `(Options: ${parts.join(" / ")})` : "";
+}
+
+function collectDecisionInputs(flags, multi, fallbackSubject = "") {
   const items = [];
   if (Array.isArray(multi?.decision)) {
     items.push(...multi.decision);
@@ -115,7 +125,29 @@ function collectDecisionInputs(flags, multi) {
       if (part.trim()) items.push(part.trim());
     }
   }
-  return items.map((raw) => parseDecisionLine(raw));
+  if (typeof flags.question === "string" && flags.question.trim()) {
+    const q = flags.question.trim();
+    items.push(/^\[(?:open\??|resolved|done|x|\s*)\]/i.test(q) ? q : `[open?] ${q}`);
+  }
+  const parsed = items.map((raw) => parseDecisionLine(raw));
+  const optionsSuffix = formatOptionsSuffix(flags.options);
+  if (optionsSuffix) {
+    const openTarget = [...parsed].reverse().find((d) => d.state === "open");
+    if (openTarget) {
+      if (!/\bOptions:/i.test(openTarget.question)) {
+        openTarget.question = `${openTarget.question} ${optionsSuffix}`;
+      }
+    } else {
+      const subj = String(fallbackSubject || "").trim();
+      const prompt = subj
+        ? subj.endsWith("?")
+          ? `${subj} ${optionsSuffix}`
+          : `Choose approach for ${subj} ${optionsSuffix}`
+        : `Choose approach ${optionsSuffix}`;
+      parsed.push(parseDecisionLine(`[open?] ${prompt}`));
+    }
+  }
+  return parsed;
 }
 
 function derivePainpoint({
@@ -254,6 +286,7 @@ function cmdStatus(workspaceRoot, flags) {
         status: t.fields.status,
         priority: t.fields.priority,
         source: t.fields.source,
+        feature: t.fields.feature || null,
         owner: parseOwnerField(t.fields.owner),
         goal: getTicketGoal(t),
         openDecisions: (t.decisions || []).filter((d) => d.state === "open").length,
@@ -416,7 +449,7 @@ function cmdAdd(workspaceRoot, flags, multi) {
   const source = typeof flags.source === "string" ? flags.source.trim() : "manual";
   const verify = typeof flags.verify === "string" ? flags.verify.trim() : "";
   const hasVerify = isConcreteVerifyValue(verify);
-  const decisions = collectDecisionInputs(flags, multi);
+  const decisions = collectDecisionInputs(flags, multi, flags.title);
   const openDecisionExists = decisions.some((d) => d.state === "open");
 
   const status = flags.status
@@ -448,6 +481,9 @@ function cmdAdd(workspaceRoot, flags, multi) {
     if (flags["derived-from"]) {
       existing.fields.derived_from = String(flags["derived-from"]).trim().toUpperCase();
     }
+    if (typeof flags.feature === "string" && flags.feature.trim()) {
+      existing.fields.feature = flags.feature.trim();
+    }
     if (decisions.length > 0) {
       existing.decisions = [...(existing.decisions || []), ...decisions];
       if (hasOpenDecisions(existing) && !flags.status) {
@@ -470,6 +506,9 @@ function cmdAdd(workspaceRoot, flags, multi) {
   };
   if (typeof flags["derived-from"] === "string" && flags["derived-from"].trim()) {
     fields.derived_from = flags["derived-from"].trim().toUpperCase();
+  }
+  if (typeof flags.feature === "string" && flags.feature.trim()) {
+    fields.feature = flags.feature.trim();
   }
   if (typeof flags.goal === "string" && flags.goal.trim()) {
     fields.goal = flags.goal.trim();
@@ -578,6 +617,7 @@ function cmdClaim(workspaceRoot, args, flags) {
 
   const scopePaths = normalizePathList(flags.scope || flags.files || "");
   const phase = typeof flags.phase === "string" ? flags.phase.trim() : "implementing";
+  const sessionId = resolveSessionId(flags["session-id"]);
   const summary =
     typeof flags.summary === "string" && flags.summary.trim()
       ? flags.summary.trim()
@@ -587,6 +627,7 @@ function cmdClaim(workspaceRoot, args, flags) {
     agent: flags.agent,
     label: flags.label,
     color: flags.color,
+    sessionId,
     ticketId: ticket.id,
     ticketTitle: ticket.title,
     phase,
@@ -611,6 +652,7 @@ function cmdClaim(workspaceRoot, args, flags) {
     id: claimRes.agent.id,
     lockedAt: claimRes.agent.heartbeat_at,
     phase: claimRes.agent.phase,
+    sessionId: claimRes.agent.session_id,
   });
   ticket.logs = Array.isArray(ticket.logs) ? ticket.logs : [];
   ticket.logs.push(
@@ -628,6 +670,7 @@ function cmdClaim(workspaceRoot, args, flags) {
     agent_id: claimRes.agent.id,
     agent_label: claimRes.agent.label,
     agent_color: claimRes.agent.color,
+    session_id: claimRes.agent.session_id,
     ticket_id: ticket.id,
     ticket_title: ticket.title,
     from_status: prevStatus,
@@ -667,7 +710,10 @@ function cmdClaim(workspaceRoot, args, flags) {
   if (claimRes.otherActive.length > 0) {
     console.log(
       `  Other active agents: ${claimRes.otherActive
-        .map((a) => `${a.id} -> ${a.ticket_id} [${a.phase}]`)
+        .map(
+          (a) =>
+            `${a.id} -> ${a.ticket_id} [${a.phase}]${a.session_id ? ` (session: ${a.session_id})` : ""}`
+        )
         .join(" | ")}`
     );
   }
@@ -704,6 +750,8 @@ function cmdRelease(workspaceRoot, args, flags) {
 
   const prevStatus = ticket.fields.status;
   const parsedOwner = parseOwnerField(ticket.fields.owner);
+  const explicitSession = typeof flags["session-id"] === "string" ? flags["session-id"].trim() : "";
+  const sessionId = resolveSessionId(explicitSession || parsedOwner?.sessionId);
   const identity = resolveAgentIdentity({
     agent: flags.agent || parsedOwner?.id,
     label: flags.label,
@@ -756,6 +804,7 @@ function cmdRelease(workspaceRoot, args, flags) {
     agent: identity.id,
     label: identity.label,
     color: identity.color,
+    sessionId,
     ticketId: ticket.id,
     ticketTitle: ticket.title,
     outcomeStatus: nextStatus,
@@ -768,6 +817,7 @@ function cmdRelease(workspaceRoot, args, flags) {
     agent_id: relRes.identity.id,
     agent_label: relRes.identity.label,
     agent_color: relRes.identity.color,
+    session_id: relRes.handover?.session_id ?? sessionId,
     ticket_id: ticket.id,
     ticket_title: ticket.title,
     from_status: prevStatus,
@@ -818,6 +868,8 @@ function cmdLog(workspaceRoot, args, flags) {
   }
 
   const parsedOwner = parseOwnerField(ticket.fields.owner);
+  const explicitSession = typeof flags["session-id"] === "string" ? flags["session-id"].trim() : "";
+  const sessionId = resolveSessionId(explicitSession || parsedOwner?.sessionId);
   const identity = resolveAgentIdentity({
     agent: flags.agent || parsedOwner?.id,
     label: flags.label,
@@ -850,6 +902,7 @@ function cmdLog(workspaceRoot, args, flags) {
     agent: identity.id,
     label: identity.label,
     color: identity.color,
+    sessionId,
     ticketId: ticket.id,
     ticketTitle: ticket.title,
     phase,
@@ -862,6 +915,7 @@ function cmdLog(workspaceRoot, args, flags) {
       id: agentEntry.id,
       lockedAt: agentEntry.heartbeat_at,
       phase: agentEntry.phase,
+      sessionId: agentEntry.session_id,
     });
   }
 
@@ -882,6 +936,7 @@ function cmdLog(workspaceRoot, args, flags) {
     agent_id: agentEntry.id,
     agent_label: agentEntry.label,
     agent_color: agentEntry.color,
+    session_id: agentEntry.session_id,
     ticket_id: ticket.id,
     ticket_title: ticket.title,
     phase: agentEntry.phase,
@@ -951,9 +1006,10 @@ function cmdAgents(workspaceRoot, flags) {
     console.log("Active agents:");
     for (const a of active) {
       const staleTag = a.stale ? " [STALE]" : "";
+      const sessionTag = a.session_id ? ` · session: ${a.session_id}` : "";
       const scope = a.claimed_paths?.length ? ` · paths: ${a.claimed_paths.join(", ")}` : "";
       console.log(
-        `  ${a.id}${staleTag} -> ${a.ticket_id || "—"} [${a.phase}]${scope}`
+        `  ${a.id}${staleTag} -> ${a.ticket_id || "—"} [${a.phase}]${sessionTag}${scope}`
       );
       if (a.last_log) console.log(`    last: ${a.last_log}`);
     }
@@ -974,7 +1030,7 @@ function cmdAgents(workspaceRoot, flags) {
   }
 }
 
-function cmdInbox(workspaceRoot, args, flags) {
+function cmdInbox(workspaceRoot, args, flags, multi) {
   const sub = (args[0] || "list").toLowerCase();
   const config = loadConfig(workspaceRoot);
   const filePath = getTicketsFilePath(workspaceRoot, config);
@@ -1020,35 +1076,68 @@ function cmdInbox(workspaceRoot, args, flags) {
         ? flags.verify.trim()
         : item.suggested_verify || "";
     const hasVerify = isConcreteVerifyValue(verify);
-    const status = flags.status
-      ? normalizeStatus(flags.status)
-      : hasVerify
+    const requestedStatus = flags.status ? normalizeStatus(flags.status) : null;
+
+    if (requestedStatus === "OPEN" && !hasVerify) {
+      const msg = `Cannot promote ${item.id} to OPEN without a concrete --verify command.`;
+      if (flags.json) printJson({ ok: false, error: msg, inboxId: item.id });
+      else console.error(`Error: ${msg}`);
+      process.exit(1);
+    }
+
+    const title =
+      typeof flags.title === "string" && flags.title.trim()
+        ? flags.title.trim()
+        : item.title;
+    const decisions = collectDecisionInputs(flags, multi, title);
+    const hasOpenDec = decisions.some((d) => d.state === "open");
+    const status = requestedStatus
+      ? requestedStatus
+      : hasVerify && !hasOpenDec
       ? "OPEN"
       : "NEEDS_DECISION";
 
+    if (status === "NEEDS_DECISION" && !hasOpenDec) {
+      const trimmedPain = String(item.painpoint || "").trim();
+      if (trimmedPain.endsWith("?")) {
+        decisions.push(parseDecisionLine(`[open?] ${trimmedPain}`));
+      } else {
+        const msg =
+          `Cannot promote ${item.id} to NEEDS_DECISION without a concrete human question or options. ` +
+          `Pass --verify <cmd> to promote as OPEN, or provide --question "..." [--options "Option A | Option B"] or --decisions "[open?] ...".`;
+        if (flags.json) printJson({ ok: false, error: msg, inboxId: item.id });
+        else console.error(`Error: ${msg}`);
+        process.exit(1);
+      }
+    }
+
+    const feature =
+      typeof flags.feature === "string" && flags.feature.trim()
+        ? flags.feature.trim()
+        : "";
+    const goal =
+      typeof flags.goal === "string" && flags.goal.trim()
+        ? flags.goal.trim()
+        : status === "OPEN"
+        ? item.painpoint
+        : `Decide and implement: ${title}`;
+
     const ticket = {
       id: nextTicketId(doc.tickets),
-      title:
-        typeof flags.title === "string" && flags.title.trim()
-          ? flags.title.trim()
-          : item.title,
+      title,
       fields: {
         status,
         priority: normalizePriority(flags.priority, item.suggested_priority || "P2"),
         source: `painpoint:${item.ticket_id || "session"}:${item.id.toLowerCase()}`,
         ...(item.ticket_id ? { derived_from: item.ticket_id } : {}),
-        goal:
-          typeof flags.goal === "string" && flags.goal.trim()
-            ? flags.goal.trim()
-            : `Resolve painpoint surfaced during ${item.ticket_id || "work"}: ${item.painpoint}`,
+        ...(feature ? { feature } : {}),
+        goal,
         constraints: "Do not weaken existing tests or touch unrelated files",
         verify: hasVerify ? verify : "—",
         budget: "45 min · diff <= 400 lines",
         notes: `Promoted from painpoint inbox ${item.id} (logged by ${item.agent_id}).`,
       },
-      decisions: hasVerify
-        ? []
-        : [parseDecisionLine(`[open?] Clarify target state & verify command for: ${item.painpoint}`)],
+      decisions,
       logs: [],
       extraLines: [],
     };
@@ -1258,6 +1347,7 @@ function cmdUpdate(workspaceRoot, args, flags, multi) {
     ticket.fields.priority = normalizePriority(flags.priority, ticket.fields.priority);
   }
   for (const key of [
+    "feature",
     "goal",
     "outcome",
     "constraints",
@@ -1274,7 +1364,7 @@ function cmdUpdate(workspaceRoot, args, flags, multi) {
     }
   }
 
-  const newDecisions = collectDecisionInputs(flags, multi);
+  const newDecisions = collectDecisionInputs(flags, multi, ticket.title);
   if (newDecisions.length > 0) {
     ticket.decisions = [...(ticket.decisions || []), ...newDecisions];
     if (hasOpenDecisions(ticket) && !flags.status) {
@@ -1287,8 +1377,10 @@ function cmdUpdate(workspaceRoot, args, flags, multi) {
     const parsedOwner = parseOwnerField(ticket.fields.owner);
     delete ticket.fields.owner;
     if (parsedOwner || flags.agent) {
+      const explicitSession = typeof flags["session-id"] === "string" ? flags["session-id"].trim() : "";
       releaseAgentTicket(workspaceRoot, config, {
         agent: flags.agent || parsedOwner?.id,
+        sessionId: resolveSessionId(explicitSession || parsedOwner?.sessionId),
         ticketId: ticket.id,
         ticketTitle: ticket.title,
         outcomeStatus: ticket.fields.status,
@@ -1480,7 +1572,11 @@ function cmdComplete(workspaceRoot, args, flags) {
 
   const prevStatus = ticket.fields.status;
   const parsedOwner = parseOwnerField(ticket.fields.owner);
-  const hasAgentContext = Boolean(flags.agent || parsedOwner?.id || process.env.TICKET_TRACKER_AGENT);
+  const explicitSession = typeof flags["session-id"] === "string" ? flags["session-id"].trim() : "";
+  const sessionId = resolveSessionId(explicitSession || parsedOwner?.sessionId);
+  const hasAgentContext = Boolean(
+    flags.agent || parsedOwner?.id || sessionId || process.env.TICKET_TRACKER_AGENT
+  );
   const identity = resolveAgentIdentity({
     agent: flags.agent || parsedOwner?.id,
     label: flags.label,
@@ -1539,10 +1635,11 @@ function cmdComplete(workspaceRoot, args, flags) {
   saveTicketsFile(filePath, doc);
 
   if (hasAgentContext) {
-    releaseAgentTicket(workspaceRoot, config, {
+    const relRes = releaseAgentTicket(workspaceRoot, config, {
       agent: identity.id,
       label: identity.label,
       color: identity.color,
+      sessionId,
       ticketId: ticket.id,
       ticketTitle: ticket.title,
       outcomeStatus: "DONE",
@@ -1554,6 +1651,7 @@ function cmdComplete(workspaceRoot, args, flags) {
       agent_id: identity.id,
       agent_label: identity.label,
       agent_color: identity.color,
+      session_id: relRes.handover?.session_id ?? sessionId,
       ticket_id: ticket.id,
       ticket_title: ticket.title,
       from_status: prevStatus,
@@ -1862,29 +1960,33 @@ Commands:
   status [--cwd <dir>] [--json]
   list [--cwd <dir>] [--status OPEN,PARKED,...] [--json]
   next [--cwd <dir>] [--json]
-  add --title <text> [--goal <text>] [--outcome <text>] [--decisions <q1 ;; q2>]
+  add --title <text> [--feature <slug>] [--goal <text>] [--outcome <text>]
+      [--decisions <q1 ;; q2>] [--question <text>] [--options <A | B>]
       [--constraints <text>] [--forbid_paths <paths>] [--verify <cmd>] [--budget <text>]
       [--priority P0..P3] [--status <status>] [--source <src>] [--derived-from <T-NNN>]
       [--notes <text>] [--ref <text>] [--cwd <dir>] [--json]
-  claim <T-NNN> --agent <id> [--label <name>] [--phase <phase>] [--scope <paths>]
-      [--summary <text>] [--force] [--cwd <dir>] [--json]
-  log <T-NNN> --agent <id> --summary <1-2 sentences> [--phase <phase>] [--files <paths>]
-      [--painpoint <text>] [--painpoint-verify <cmd>] [--painpoint-title <text>]
-      [--painpoint-priority P0..P3] [--derive-decision] [--cwd <dir>] [--json]
-  release <T-NNN> [--agent <id>] [--status OPEN|PARKED|NEEDS_DECISION] [--summary <text>]
-      [--painpoint <text>] [--notes <text>] [--files <paths>] [--cwd <dir>] [--json]
+  claim <T-NNN> --agent <id> [--session-id <id>] [--label <name>] [--phase <phase>]
+      [--scope <paths>] [--summary <text>] [--force] [--cwd <dir>] [--json]
+  log <T-NNN> --agent <id> --summary <1-2 sentences> [--session-id <id>] [--phase <phase>]
+      [--files <paths>] [--painpoint <text>] [--painpoint-verify <cmd>]
+      [--painpoint-title <text>] [--painpoint-priority P0..P3] [--derive-decision]
+      [--cwd <dir>] [--json]
+  release <T-NNN> [--agent <id>] [--session-id <id>] [--status OPEN|PARKED|NEEDS_DECISION]
+      [--summary <text>] [--painpoint <text>] [--notes <text>] [--files <paths>]
+      [--cwd <dir>] [--json]
   decide <T-NNN> --answer <text> [--question <substr>] [--verify <cmd>] [--goal <text>]
       [--keep-status] [--cwd <dir>] [--json]
   agents [--prune] [--cwd <dir>] [--json]
-  inbox [list|approve <PP-NNN>|dismiss <PP-NNN>] [--verify <cmd>] [--status <status>]
+  inbox [list|approve <PP-NNN>|dismiss <PP-NNN>] [--verify <cmd>] [--feature <slug>]
+      [--question <text>] [--options <A | B>] [--decisions <q>] [--status <status>]
       [--priority P0..P3] [--title <text>] [--goal <text>] [--all] [--cwd <dir>] [--json]
-  update <T-NNN> [--status <status>] [--priority P0..P3] [--notes <text>] [--goal <text>]
-      [--verify <cmd>] [--outcome <text>] [--constraints <text>] [--forbid_paths <paths>]
-      [--ref <text>] [--force-done] [--cwd <dir>] [--json]
-  complete <T-NNN> [--agent <id>] [--notes <text>] [--ref <text>] [--review-verdict PASS]
-      [--painpoint <text>] [--painpoint-verify <cmd>] [--timeout <sec>]
-      [--skip-diff-budget] [--allow-test-changes] [--skip-constraints] [--skip-yanluo]
-      [--cwd <dir>] [--json]
+  update <T-NNN> [--status <status>] [--priority P0..P3] [--feature <slug>] [--notes <text>]
+      [--goal <text>] [--verify <cmd>] [--outcome <text>] [--constraints <text>]
+      [--forbid_paths <paths>] [--ref <text>] [--force-done] [--cwd <dir>] [--json]
+  complete <T-NNN> [--agent <id>] [--session-id <id>] [--notes <text>] [--ref <text>]
+      [--review-verdict PASS] [--painpoint <text>] [--painpoint-verify <cmd>]
+      [--timeout <sec>] [--skip-diff-budget] [--allow-test-changes] [--skip-constraints]
+      [--skip-yanluo] [--cwd <dir>] [--json]
   sync-yanluo [--cwd <dir>] [--include-gaps] [--resolve-passing] [--dry-run] [--json]
 `);
 }
@@ -1921,7 +2023,7 @@ switch (command) {
     cmdAgents(workspaceRoot, flags);
     break;
   case "inbox":
-    cmdInbox(workspaceRoot, args, flags);
+    cmdInbox(workspaceRoot, args, flags, multi);
     break;
   case "update":
     cmdUpdate(workspaceRoot, args, flags, multi);

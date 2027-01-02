@@ -78,10 +78,11 @@ function main() {
     const agentPreview = activeAgents
       .slice(0, 5)
       .map((a) => {
-        const scope = a.claimed_paths?.length
-          ? ` (${a.claimed_paths.slice(0, 2).join(", ")})`
-          : "";
-        return `${a.id} -> ${a.ticket_id || "—"} [${a.phase}]${scope}`;
+        const meta = [];
+        if (a.session_id) meta.push(`session: ${a.session_id}`);
+        if (a.claimed_paths?.length) meta.push(a.claimed_paths.slice(0, 2).join(", "));
+        const suffix = meta.length ? ` (${meta.join(" · ")})` : "";
+        return `${a.id} -> ${a.ticket_id || "—"} [${a.phase}]${suffix}`;
       })
       .join(" | ");
     lines.push(

@@ -40,10 +40,12 @@ Use `../../scripts/tickets.mjs` relative to this `SKILL.md` file (`--cwd "<works
    node "<plugin-root>/scripts/tickets.mjs" claim T-001 \
      --cwd "<workspace-root>" \
      --agent "<your-agent-id>" \
+     --session-id "<conversation-id>" \
      --phase implementing \
      --scope "path/to/module/,path/to/file.ts" \
      --summary "Starting implementation of T-001."
    ```
+   - Passing `--session-id` (or setting `TICKET_TRACKER_SESSION_ID` / `AGY_CONVERSATION_ID`) isolates Stop-hook checks to your session and exposes your session ID in `agents` / `SessionStart` so parallel agents can coordinate directly.
    - If `claim` reports a lock conflict with another active agent, pick a different ticket instead of colliding. If it reports a path overlap, coordinate carefully around the other agent's scope.
 
 4. **Implement within `constraints` and `budget`, logging milestones & painpoints:**
@@ -69,6 +71,7 @@ Use `../../scripts/tickets.mjs` relative to this `SKILL.md` file (`--cwd "<works
        --painpoint-verify "npm test -- proxy"
 
      # With product/ambiguous painpoint (no --painpoint-verify) -> queues in .tickets/inbox.json for user approval
+     # Never escalate purely technical refactors as NEEDS_DECISION; give technical painpoints a concrete --painpoint-verify.
      node "<plugin-root>/scripts/tickets.mjs" log T-001 \
        --cwd "<workspace-root>" \
        --agent "<your-agent-id>" \

@@ -20,7 +20,7 @@
   - `2027-01-02T04:08:22Z` · `agent-plugin-t001` · Fixed resolveAgentIdentity to accept existing identity objects ({ id, label, color }) and updated painpoint title extraction to split only on real sentence boundaries in agents.mjs and tickets.mjs; added regression coverage (12/12 tests passing, strict plugin validation passed).
 
 ## T-002 · Add feature field, agent session_id tracking, and strict NEEDS_DECISION quality guards
-- **status:** OPEN
+- **status:** DONE
 - **priority:** P0
 - **source:** session
 - **goal:** Support feature: <slug> in Tickets.md, require/persist session_id on claim/log and .tickets/agents.json so parallel agents can contact each other, and enforce concrete decision options on NEEDS_DECISION (preventing vague technical boilerplate like Clarify target state from inbox promotion).
@@ -28,7 +28,11 @@
 - **verify:** `node --test test/*.test.mjs && agy plugin validate --strict .`
 - **budget:** 45 min · diff <= 400 lines
 - **ref:** scripts/lib/parser.mjs · scripts/lib/agents.mjs · scripts/tickets.mjs
-- **notes:** Fixes root cause of weak T-002 ticket generation and adds inter-agent session contact IDs.
+- **proof:** verified_by=tickets.mjs:complete · exit=0 · 10.2s · diff=+306/-55 · review=PASS · 2027-01-02T04:20:57.459Z
+- **notes:** Added feature field ordering/CLI support, session_id tracking across locks/handovers/events with sibling-isolated Stop hook, strict NEEDS_DECISION quality guards on inbox approve & add, docs updates, and regression tests (14/14 pass, strict plugin validation pass, independent P0 review PASS).
+- **log:**
+  - `2027-01-02T04:09:45Z` · `agent-plugin-t002` · Claimed T-002 for feature field, session_id tracking, and NEEDS_DECISION quality guards.
+  - `2027-01-02T04:20:57Z` · `agent-plugin-t002` · Added feature field ordering/CLI support, session_id tracking across locks/handovers/events with sibling-isolated Stop hook, strict NEEDS_DECISION quality guards on inbox approve & add, docs updates, and regression tests (14/14 pass, strict plugin validation pass, independent P0 review PASS).
 
 ## T-003 · Add RESEARCH status column and dedicated Research Agent skill (/tickets-research)
 - **status:** OPEN

@@ -22,18 +22,20 @@ Use the bundled zero-dependency Node.js CLI located at `../../scripts/tickets.mj
    node "<plugin-root>/scripts/tickets.mjs" list --cwd "<workspace-root>" --status OPEN,IN_PROGRESS,PARKED,NEEDS_DECISION
    ```
 2. **Shape each item with a clear Zielbild (`goal`) and 4 verification edges:**
+   - `feature`: Optional `--feature <slug>` tying the ticket to a feature area.
    - `goal`: Concrete observable end state and product/technical intent (not "work on X").
-   - `decisions`: Record any open product decisions with `--decisions "[open?] Question..."` (all product decisions belong to the user unless clearly derivable from existing requirements/code).
+   - `decisions`: Record genuine product/scope decisions with `--question "..." --options "Option A | Option B"` or `--decisions "[open?] Question (Options: A / B)"`.
    - `constraints` & `forbid_paths`: Paths or patterns that must not change (e.g., `migrations/`, `examples/`, secrets, existing tests).
    - `verify`: One deterministic shell command that exits `0` only when done. Check `package.json`, `Cargo.toml`, `Makefile`, or `yanluo.config.json` to pick a real command that exists in this repository.
    - `budget`: Realistic cap (default `45 min · diff <= 500 lines`).
-3. **Handle vague or human-gated items honestly:**
-   - If an item has **no deterministic `verify` command** or has an **open product decision**, do **not** invent a fake check or guess the product choice. Add it with `--decisions "[open?] ..."` (which automatically sets `NEEDS_DECISION`) and ask the user.
+3. **Keep `NEEDS_DECISION` high-signal:**
+   - Reserve `NEEDS_DECISION` for real product/UX/policy choices with a concrete question and options — **never** escalate purely technical refactors or vague boilerplate (inspect the repo and provide a concrete `--verify` command instead).
 4. **Persist via the helper CLI** (one command per new ticket, or `update` if refining an existing ticket):
    ```bash
    node "<plugin-root>/scripts/tickets.mjs" add \
      --cwd "<workspace-root>" \
      --title "Short imperative title" \
+     --feature "billing-tax" \
      --priority P1 \
      --source session \
      --goal "Concrete target state (Zielbild)" \

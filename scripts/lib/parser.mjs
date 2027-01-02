@@ -16,6 +16,7 @@ const STANDARD_FIELD_ORDER = [
   "source",
   "owner",
   "derived_from",
+  "feature",
   "goal",
   "outcome",
   "decisions",
@@ -173,11 +174,13 @@ export function formatLogLine({
   return out;
 }
 
-export function formatOwnerField({ id, lockedAt, phase }) {
+export function formatOwnerField({ id, lockedAt, phase, sessionId }) {
   if (!id) return "";
   const meta = [];
   if (lockedAt) meta.push(`locked: ${String(lockedAt).replace(/\.\d{3}Z$/, "Z")}`);
   if (phase) meta.push(`phase: ${phase}`);
+  const cleanSession = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (cleanSession) meta.push(`session: ${cleanSession}`);
   return meta.length > 0 ? `${id} (${meta.join(" · ")})` : id;
 }
 
@@ -185,15 +188,17 @@ export function parseOwnerField(raw) {
   const s = String(raw || "").trim();
   if (!s || s === "—" || s === "-") return null;
   const m = /^([^\s(]+)(?:\s*\((.+)\))?$/.exec(s);
-  if (!m) return { id: s, lockedAt: null, phase: null };
+  if (!m) return { id: s, lockedAt: null, phase: null, sessionId: null };
   const id = m[1].trim();
   const inside = m[2] || "";
   const lockedMatch = /locked:\s*([^·)]+)/i.exec(inside);
   const phaseMatch = /phase:\s*([^·)]+)/i.exec(inside);
+  const sessionMatch = /session:\s*([^·)]+)/i.exec(inside);
   return {
     id,
     lockedAt: lockedMatch ? lockedMatch[1].trim() : null,
     phase: phaseMatch ? phaseMatch[1].trim() : null,
+    sessionId: sessionMatch ? sessionMatch[1].trim() : null,
   };
 }
 

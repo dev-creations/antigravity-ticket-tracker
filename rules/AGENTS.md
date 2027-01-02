@@ -11,12 +11,13 @@ Every ticket uses an incrementing `T-NNN` ID, a clear **goal (Zielbild)**, expli
 - **status:** OPEN | IN_PROGRESS | PARKED | NEEDS_DECISION | DONE
 - **priority:** P0 | P1 | P2 | P3
 - **source:** manual | session | painpoint:<T-NNN>:<slug> | yanluo:<engine>:<scenario_id>
-- **owner:** agent-id (locked: 2027-01-01T21:15Z · phase: implementing)
+- **owner:** agent-id (locked: 2027-01-01T21:15Z · phase: implementing · session: conv-abc123)
 - **derived_from:** T-000
+- **feature:** feature-slug
 - **goal:** Concrete target state & product/technical intent (Zielbild)
 - **decisions:**
   - [resolved] Clarified question -> Chosen product decision
-  - [open?] Unresolved product decision requiring user input
+  - [open?] Concrete product question (Options: Option A / Option B)
 - **constraints:** Forbidden paths, patterns, or non-goals
 - **forbid_paths:** migrations/, examples/
 - **verify:** One deterministic shell command that exits 0 only when done
@@ -28,9 +29,9 @@ Every ticket uses an incrementing `T-NNN` ID, a clear **goal (Zielbild)**, expli
 
 ## Working Rules
 
-1. **Goal & product decisions belong to the user:** Every open ticket must have a clear `goal` (Zielbild). All product decisions belong to the user unless unambiguously derivable from existing specs/code. If a product decision or deterministic `verify` command is missing, record `[open?]` under `decisions`, set status to `NEEDS_DECISION`, and ask the user instead of guessing.
-2. **Coordinate across active agents before editing:** Check active agents and recent handovers (`scripts/tickets.mjs agents`) before starting work so parallel agents know who is modifying which paths and what another agent recently built.
-3. **Lock while working, log concisely, derive painpoints:** Start work by locking the ticket via `scripts/tickets.mjs claim <ID> --agent <id> --scope "<paths>"`. Log meaningful milestones in 1–2 short sentences via `scripts/tickets.mjs log <ID> --summary "..." [--painpoint "..." --painpoint-verify "..."]`. Technical painpoints with a concrete verify command auto-create a linked `OPEN` follow-up ticket; ambiguous/product painpoints go into `.tickets/inbox.json` for user approval.
+1. **Goal & product decisions belong to the user:** Every open ticket must have a clear `goal` (Zielbild) and optional `feature` slug. Reserve `NEEDS_DECISION` strictly for genuine product/UX/scope choices phrased as a concrete question with options (`--question "..." --options "A | B"`) — never escalate purely technical refactors or vague boilerplate as `NEEDS_DECISION`.
+2. **Coordinate across active agents before editing:** Check active agents and recent handovers (`scripts/tickets.mjs agents`) before starting work so parallel agents know who is modifying which paths, their `session_id` for direct messaging, and what another agent recently built.
+3. **Lock while working, log concisely, derive painpoints:** Start work by locking the ticket via `scripts/tickets.mjs claim <ID> --agent <id> --session-id <conv-id> --scope "<paths>"`. Log meaningful milestones in 1–2 short sentences via `scripts/tickets.mjs log <ID> --summary "..." [--painpoint "..." --painpoint-verify "..."]`. Technical painpoints with a concrete verify command auto-create a linked `OPEN` follow-up ticket; ambiguous/product painpoints go into `.tickets/inbox.json` for user approval (promote with `--verify` for `OPEN`, or `--question` / `--options` for `NEEDS_DECISION`).
 4. **Close deterministically, never by hand:** Close tickets ONLY via `/tickets-work` / `scripts/tickets.mjs complete <ID>`, which executes `verify`, checks `forbid_paths` / `constraints`, enforces `budget` diff limits, scans test integrity, runs optional `yanluo check`, releases the agent lock, records the handover, and stamps `- **proof:** verified_by=tickets.mjs:complete ...`. For `P0`/`P1` tickets or large diffs, run a fresh reviewer subagent on `git diff` first.
 5. **Release or park honestly when blocked:** Never leave a ticket locked/`IN_PROGRESS` at turn end. If blocked or needing input, run `scripts/tickets.mjs release <ID> --status PARKED --summary "..."` with what was tried and what a human must decide — never weaken tests or suppress assertions.
 6. **Keep `Tickets.md` deduplicated:** Check existing active entries before adding new tickets.
