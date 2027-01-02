@@ -1465,3 +1465,144 @@ test("UI changes require persisted screenshot proof, walkthrough stamps proof & 
     fs.rmSync(scratchDir, { recursive: true, force: true });
   }
 });
+
+test("init-knowledge scaffolds lean Product/Principles/Features/feature docs idempotently without overwriting", () => {
+  const dir = mkTempDir("init-knowledge");
+  try {
+    const first = JSON.parse(runCli(["init-knowledge", "--cwd", dir, "--feature", "auth", "--json"]));
+    assert.equal(first.ok, true);
+    assert.deepEqual(first.created, ["Product.md", "Principles.md", "Features.md", "features/auth.md"]);
+    assert.match(fs.readFileSync(path.join(dir, "Product.md"), "utf8"), /## Vision/);
+    assert.match(fs.readFileSync(path.join(dir, "Principles.md"), "utf8"), /^- Verify every change/m);
+    assert.match(fs.readFileSync(path.join(dir, "Features.md"), "utf8"), /\| `auth` \| Planned \|/);
+    assert.match(fs.readFileSync(path.join(dir, "features", "auth.md"), "utf8"), /```mermaid[\s\S]+stateDiagram-v2/);
+
+    // Second run preserves user edits unless --force is passed
+    fs.writeFileSync(path.join(dir, "Product.md"), "# Custom Vision\n", "utf8");
+    const second = JSON.parse(runCli(["init-knowledge", "--cwd", dir, "--feature", "auth", "--json"]));
+    assert.deepEqual(second.created, []);
+    assert.deepEqual(second.skipped, ["Product.md", "Principles.md", "Features.md", "features/auth.md"]);
+    assert.equal(fs.readFileSync(path.join(dir, "Product.md"), "utf8"), "# Custom Vision\n");
+
+    const forced = JSON.parse(runCli(["init-knowledge", "--cwd", dir, "--force", "--json"]));
+    assert.deepEqual(forced.overwritten, ["Product.md", "Principles.md", "Features.md"]);
+    assert.match(fs.readFileSync(path.join(dir, "Product.md"), "utf8"), /## Vision/);
+    assert.equal(JSON.parse(runCliExpectFail(["init-knowledge", "--cwd", dir, "--feature", "../escape", "--json"]).stdout).ok, false);
+    const bareDir = mkTempDir("init-bare");
+    try {
+      runCli(["init-knowledge", "--cwd", bareDir]);
+      assert.match(runHook(HOOK_START, { workspacePaths: [bareDir], cwd: bareDir }).injectSteps[0].systemMessage.systemMessage, /0 features/);
+    } finally { fs.rmSync(bareDir, { recursive: true, force: true }); }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("memory reflect/approve/prune/meditate loop and complete --reflect match Yanluo memory.json schema", () => {
+  const dir = mkTempDir("memory-loop");
+  const passCmd = `\`"${process.execPath}" -e "process.exit(0)"\``;
+  try {
+    initGitRepo(dir);
+    const m1 = JSON.parse(runCli(["memory", "add", "--cwd", dir, "--text", "Always validate screenshot magic bytes before saving proofs.", "--category", "verification", "--ticket", "T-004", "--agent", "agent-a", "--json"]));
+    assert.equal(m1.action, "added");
+    assert.equal(m1.item.id, "MEM-001");
+    assert.equal(m1.item.status, "new");
+    assert.equal(m1.item.source_ticket, "T-004");
+
+    // Exact normalized duplicate returns existing entry; invalid/bare category and stale-days fail cleanly
+    const dup = JSON.parse(runCli(["memory", "add", "--cwd", dir, "--text", "always validate screenshot magic bytes before saving proofs", "--json"]));
+    assert.equal(dup.action, "existing");
+    assert.equal(dup.item.id, "MEM-001");
+    runCliExpectFail(["memory", "add", "--cwd", dir, "--text", "Bad cat", "--category", "invalid"]);
+    runCliExpectFail(["memory", "add", "--cwd", dir, "--text", "Bare cat", "--category"]);
+    for (const badDays of [["--stale-days"], ["--stale-days", ""], ["--stale-days", "-2"], ["--stale-days", "abc"]]) {
+      assert.equal(JSON.parse(runCliExpectFail(["memory", "meditate", "--cwd", dir, ...badDays, "--json"]).stdout).ok, false);
+    }
+
+    runCli(["memory", "add", "--cwd", dir, "--text", "Always validate screenshot magic bytes before saving proof files.", "--category", "verification"]);
+    const m3 = JSON.parse(runCli(["memory", "add", "--cwd", dir, "--text", "Keep SessionStart injections strictly under eight lines.", "--category", "principle", "--json"]));
+    assert.equal(m3.item.source_ticket, null);
+
+    runCli(["add", "--cwd", dir, "--title", "Ship memory reflect", "--verify", passCmd]);
+    assert.equal(JSON.parse(runCliExpectFail(["complete", "T-001", "--cwd", dir, "--reflect", "", "--json"]).stdout).gate, "reflect");
+    assert.equal(JSON.parse(runCliExpectFail(["complete", "T-001", "--cwd", dir, "--reflect", "Lesson", "--reflect-category", "--json"]).stdout).gate, "reflect");
+    const done = JSON.parse(runCli(["complete", "T-001", "--cwd", dir, "--agent", "agent-a", "--reflect", "Validate JSON schema parity against Yanluo store.rs before editing.", "--reflect-category", "gotcha", "--json"]));
+    assert.equal(done.ok, true);
+    assert.equal(done.reflected.action, "added");
+    assert.equal(done.reflected.item.id, "MEM-004");
+    assert.equal(done.reflected.item.source_ticket, "T-001");
+
+    // Approve MEM-001 & MEM-003; prune MEM-004; verify exact Yanluo MemoryFile/MemoryEntry schema
+    assert.equal(JSON.parse(runCli(["memory", "approve", "MEM-001", "--cwd", dir, "--json"])).item.status, "approved");
+    runCli(["memory", "approve", "MEM-003", "--cwd", dir]);
+    assert.equal(JSON.parse(runCli(["memory", "prune", "MEM-004", "--cwd", dir, "--json"])).item.status, "pruned");
+
+    const memPath = path.join(dir, ".tickets", "memory.json");
+    const rawMem = JSON.parse(fs.readFileSync(memPath, "utf8"));
+    assert.equal(rawMem.schema_version, 1);
+    assert.equal(typeof rawMem.updated_at, "string");
+    assert.deepEqual(Object.keys(rawMem.items[0]).sort(), ["category", "created_at", "id", "source_ticket", "status", "text", "updated_at"]);
+    assert.match(runCli(["memory", "list", "--cwd", dir]), /MEM-002 \[New\]/);
+    assert.equal(JSON.parse(runCli(["memory", "list", "--cwd", dir, "--json"])).items.length, 3);
+    assert.equal(JSON.parse(runCli(["memory", "list", "--cwd", dir, "--all", "--json"])).items.length, 4);
+
+    // Add a stale unapproved entry (20d old), verify meditate detects near-dup + stale + promotion candidates
+    runCli(["memory", "add", "--cwd", dir, "--text", "Stale unreviewed gotcha from earlier sprint.", "--category", "gotcha"]);
+    const backdated = JSON.parse(fs.readFileSync(memPath, "utf8"));
+    const oldIso = new Date(Date.now() - 20 * 86_400_000).toISOString();
+    backdated.items[4].created_at = oldIso;
+    backdated.items[4].updated_at = oldIso;
+    fs.writeFileSync(memPath, JSON.stringify(backdated, null, 2));
+
+    const medDry = JSON.parse(runCli(["memory", "meditate", "--cwd", dir, "--json"]));
+    assert.equal(medDry.duplicates.length, 1);
+    assert.equal(medDry.duplicates[0].id, "MEM-002");
+    assert.equal(medDry.duplicates[0].duplicate_of, "MEM-001");
+    assert.equal(medDry.stale.length, 1);
+    assert.equal(medDry.stale[0].id, "MEM-005");
+    assert.ok(medDry.promotionCandidates.some((p) => p.id === "MEM-003" && p.target === "Principles.md"));
+    assert.ok(medDry.promotionCandidates.some((p) => p.id === "MEM-001" && p.target === "mechanical_check"));
+
+    const medApplied = JSON.parse(runCli(["memory", "meditate", "--cwd", dir, "--apply", "--json"]));
+    assert.deepEqual(medApplied.prunedIds, ["MEM-002"]);
+    assert.equal(medApplied.activeCount, 3);
+    const medStale = JSON.parse(runCli(["memory", "meditate", "--cwd", dir, "--apply", "--prune-stale", "--json"]));
+    assert.deepEqual(medStale.prunedIds, ["MEM-005"]);
+    assert.equal(medStale.activeCount, 2);
+
+    const events = fs.readFileSync(path.join(dir, ".tickets", "events.jsonl"), "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    for (const type of ["memory_add", "memory_approve", "memory_prune", "memory_meditate"]) {
+      assert.ok(events.some((e) => e.type === type), `missing event ${type}`);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("SessionStart progressive disclosure surfaces knowledge pointers and [New] memory counts within <= 8 lines", () => {
+  const dir = mkTempDir("session-disclosure");
+  const passCmd = `\`"${process.execPath}" -e "process.exit(0)"\``;
+  try {
+    initGitRepo(dir);
+    runCli(["init-knowledge", "--cwd", dir, "--feature", "auth"]);
+    fs.writeFileSync(path.join(dir, "features", "auth.md"), "# Auth\n\nSECRET_FEATURE_BODY_NEVER_DUMP\n", "utf8");
+    fs.writeFileSync(path.join(dir, "features", "billing.md"), "# Billing\n", "utf8");
+    runCli(["add", "--cwd", dir, "--title", "Wire auth flow", "--verify", passCmd]);
+    runCli(["add", "--cwd", dir, "--title", "Wire billing flow", "--verify", passCmd]);
+    runCli(["claim", "T-001", "--cwd", dir, "--agent", "agent-a", "--session-id", "conv-1", "--scope", "src/"]);
+    runCli(["complete", "T-002", "--cwd", dir, "--agent", "agent-b", "--notes", "Done billing."]);
+    runCli(["memory", "add", "--cwd", dir, "--text", "Prefer contract tests over mocks.", "--category", "principle"]);
+    runCli(["memory", "add", "--cwd", dir, "--text", "Never dump feature docs on startup.", "--category", "pattern"]);
+    runCli(["memory", "approve", "MEM-001", "--cwd", dir]);
+    fs.writeFileSync(path.join(dir, "yanluo.config.json"), "{}\n");
+
+    const out = runHook(HOOK_START, { workspacePaths: [dir], cwd: dir });
+    const msg = out.injectSteps[0].systemMessage.systemMessage;
+    assert.ok(msg.split("\n").length <= 8, `Expected <= 8 lines:\n${msg}`);
+    assert.match(msg, /Project docs: Product\.md, Principles\.md, Features\.md \(2 features — load features\/<slug>\.md only for your active ticket\)\./);
+    assert.match(msg, /Curated memory: 1 approved, 1 \[New\] \(review in yanluo tickets or tickets\.mjs memory list\)\./);
+    assert.doesNotMatch(msg, /SECRET_FEATURE_BODY_NEVER_DUMP/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

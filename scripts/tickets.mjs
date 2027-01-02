@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fs from "node:fs";
 import path from "node:path";
 import {
   loadConfig,
@@ -48,6 +49,7 @@ import {
 } from "./lib/verify.mjs";
 import {
   addInboxItem,
+  addMemoryItem,
   appendEvent,
   claimAgentTicket,
   computePathOverlaps,
@@ -56,6 +58,9 @@ import {
   isAgentStale,
   loadAgentsRegistry,
   loadInbox,
+  loadMemory,
+  meditateMemory,
+  normalizeMemoryCategory,
   normalizePathList,
   pruneStaleAgents,
   readRecentEvents,
@@ -63,6 +68,8 @@ import {
   resolveAgentIdentity,
   resolveSessionId,
   updateInboxItem,
+  updateMemoryItem,
+  VALID_MEMORY_CATEGORIES,
 } from "./lib/agents.mjs";
 
 function parseArgs(argv) {
@@ -1587,6 +1594,13 @@ function cmdComplete(workspaceRoot, args, flags) {
     failGate("ui_screenshot", `UI changes (${uiFiles.slice(0, 5).join(", ") || "--ui"}) require persisted screenshot proof. Pass --screenshot <path-to-png|jpg|webp> (or --skip-screenshot).`, { uiFiles });
   }
 
+  const reflectText = typeof flags.reflect === "string" ? flags.reflect.trim() : "";
+  const rawReflectCat = typeof flags["reflect-category"] === "string" ? flags["reflect-category"].trim().toLowerCase() : "";
+  if (flags.reflect !== undefined && !reflectText) failGate("reflect", "--reflect requires a concise lesson string.");
+  if (flags["reflect-category"] !== undefined && !VALID_MEMORY_CATEGORIES.includes(rawReflectCat)) {
+    failGate("reflect", `Invalid --reflect-category "${rawReflectCat}". Use: ${VALID_MEMORY_CATEGORIES.join(", ")}.`);
+  }
+
   // Gate 4: Execute the ticket's deterministic verify command
   const timeoutSec = flags.timeout ? Number.parseInt(String(flags.timeout), 10) : 300;
   const timeoutMs =
@@ -1722,6 +1736,20 @@ function cmdComplete(workspaceRoot, args, flags) {
 
   saveTicketsFile(filePath, doc);
 
+  let reflectResult = null;
+  if (reflectText) {
+    reflectResult = addMemoryItem(workspaceRoot, config, {
+      text: reflectText, category: rawReflectCat || "pattern", sourceTicket: ticket.id,
+    });
+    if (reflectResult.action === "added") {
+      appendEvent(workspaceRoot, config, {
+        type: "memory_add", agent_id: identity.id, agent_label: identity.label, agent_color: identity.color,
+        session_id: sessionId, ticket_id: ticket.id, memory_id: reflectResult.item.id, to_status: "new",
+        summary: `Captured memory ${reflectResult.item.id} (${reflectResult.item.category}): ${reflectResult.item.text}`,
+      });
+    }
+  }
+
   let relRes = null;
   if (hasAgentContext) {
     relRes = releaseAgentTicket(workspaceRoot, config, {
@@ -1776,6 +1804,7 @@ function cmdComplete(workspaceRoot, args, flags) {
       : null,
     yanluoChecked,
     derived: derivedResult,
+    reflected: reflectResult,
   };
 
   if (flags.json) {
@@ -1786,7 +1815,137 @@ function cmdComplete(workspaceRoot, args, flags) {
     if (screenshotProof) {
       console.log(`  screenshot: ${screenshotProof.relPath}`);
     }
+    if (reflectResult?.item) {
+      const badge = reflectResult.item.status === "new" ? "[New]" : `[${reflectResult.item.status}]`;
+      console.log(`  memory: ${reflectResult.item.id} ${badge} (${reflectResult.item.category}) ${reflectResult.item.text}`);
+    }
   }
+}
+
+function cmdMemory(workspaceRoot, args, flags) {
+  const sub = (args[0] || "list").toLowerCase();
+  const config = loadConfig(workspaceRoot);
+  const fail = (msg) => { if (flags.json) printJson({ ok: false, error: msg }); else console.error(`Error: ${msg}`); process.exit(1); };
+
+  if (sub === "list") {
+    const memory = loadMemory(workspaceRoot, config);
+    const items = flags.all ? memory.items : memory.items.filter((it) => it.status !== "pruned");
+    const counts = {
+      total: memory.items.length,
+      new: memory.items.filter((it) => it.status === "new").length,
+      approved: memory.items.filter((it) => it.status === "approved").length,
+      pruned: memory.items.filter((it) => it.status === "pruned").length,
+    };
+    if (flags.json) return printJson({ workspace: workspaceRoot, items, counts });
+    if (items.length === 0) return console.log("Project memory is empty.");
+    for (const it of items) console.log(`${it.id} ${it.status === "new" ? "[New]" : `[${it.status}]`} (${[it.category, it.source_ticket].filter(Boolean).join(" · ")}) ${it.text}`);
+    return;
+  }
+
+  if (sub === "add") {
+    const text = typeof flags.text === "string" ? flags.text.trim() : "";
+    if (!text) fail("--text is required.");
+    const rawCat = typeof flags.category === "string" ? flags.category.trim().toLowerCase() : "";
+    if (flags.category !== undefined && !VALID_MEMORY_CATEGORIES.includes(rawCat)) fail(`invalid --category "${rawCat}". Use: ${VALID_MEMORY_CATEGORIES.join(", ")}.`);
+    const res = addMemoryItem(workspaceRoot, config, {
+      text, category: normalizeMemoryCategory(rawCat, "pattern"),
+      sourceTicket: typeof flags.ticket === "string" && flags.ticket.trim() ? flags.ticket.trim().toUpperCase() : null,
+    });
+    if (res.action === "added") {
+      const identity = resolveAgentIdentity({ agent: flags.agent, label: flags.label });
+      appendEvent(workspaceRoot, config, {
+        type: "memory_add", agent_id: identity.id, agent_label: identity.label, agent_color: identity.color,
+        ticket_id: res.item.source_ticket || undefined, memory_id: res.item.id, to_status: "new",
+        summary: `Captured memory ${res.item.id} (${res.item.category}): ${res.item.text}`,
+      });
+    }
+    const badge = res.item.status === "new" ? "[New]" : `[${res.item.status}]`;
+    if (flags.json) printJson({ ok: true, action: res.action, item: res.item });
+    else console.log(`${res.action === "added" ? "Added" : "Existing"} ${res.item.id} ${badge} (${res.item.category}): ${res.item.text}`);
+    return;
+  }
+
+  if (sub === "approve" || sub === "prune") {
+    const memId = (args[1] || "").trim().toUpperCase();
+    if (!memId) fail("memory ID (e.g. MEM-001) is required.");
+    const nextStatus = sub === "approve" ? "approved" : "pruned";
+    const item = updateMemoryItem(workspaceRoot, config, memId, { status: nextStatus });
+    if (!item) fail(`memory entry ${memId} not found.`);
+    appendEvent(workspaceRoot, config, {
+      type: sub === "approve" ? "memory_approve" : "memory_prune",
+      agent_id: "user", agent_label: "User", agent_color: "#0f172a",
+      ticket_id: item.source_ticket || undefined, memory_id: item.id, to_status: nextStatus,
+      summary: `Memory ${item.id} marked ${nextStatus}`,
+    });
+    if (flags.json) printJson({ ok: true, action: nextStatus, item });
+    else console.log(`Marked ${item.id} [${nextStatus}]: ${item.text}`);
+    return;
+  }
+
+  if (sub === "meditate") {
+    let staleDays = 14;
+    if (flags["stale-days"] !== undefined) {
+      const rawDays = typeof flags["stale-days"] === "string" ? flags["stale-days"].trim() : "";
+      const parsedDays = rawDays !== "" ? Number(rawDays) : NaN;
+      if (!Number.isFinite(parsedDays) || parsedDays < 0) fail("--stale-days must be a non-negative number.");
+      staleDays = parsedDays;
+    }
+    const result = meditateMemory(workspaceRoot, config, {
+      apply: Boolean(flags.apply), pruneStale: Boolean(flags["prune-stale"]), staleDays,
+    });
+    if (result.applied && result.prunedIds.length > 0) {
+      appendEvent(workspaceRoot, config, {
+        type: "memory_meditate", agent_id: "user", agent_label: "User", agent_color: "#0f172a",
+        summary: `Meditated memory: pruned ${result.prunedIds.join(", ")}`,
+      });
+    }
+    if (flags.json) return printJson({ ok: true, workspace: workspaceRoot, ...result });
+    console.log(`Memory meditate (${result.activeCount} active): ${result.duplicates.length} duplicate(s), ${result.stale.length} stale [New], ${result.promotionCandidates.length} promotion candidate(s)${result.prunedIds.length ? ` · pruned: ${result.prunedIds.join(", ")}` : ""}`);
+    for (const d of result.duplicates) console.log(`  dup (${d.reason}): ${d.id} overlaps ${d.duplicate_of} — ${d.text}`);
+    for (const s of result.stale) console.log(`  stale (${s.age_days}d): ${s.id} — ${s.text}`);
+    for (const p of result.promotionCandidates) console.log(`  promote -> ${p.target}: ${p.id} (${p.category}) — ${p.text}`);
+    return;
+  }
+
+  fail(`Unknown memory subcommand: ${sub}. Use list | add | approve | prune | meditate.`);
+}
+
+function cmdInitKnowledge(workspaceRoot, flags) {
+  let slug = null;
+  if (flags.feature !== undefined) {
+    const raw = typeof flags.feature === "string" ? flags.feature.trim().toLowerCase() : "";
+    if (!raw || raw.includes("..") || raw.includes("/") || raw.includes("\\") || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(raw)) {
+      const msg = "--feature must be a clean slug (a-z, 0-9, -, _).";
+      if (flags.json) printJson({ ok: false, error: msg }); else console.error(`Error: ${msg}`);
+      process.exit(1);
+    }
+    slug = raw;
+  }
+  const projectName = path.basename(workspaceRoot) || "Project";
+  const featureRow = slug
+    ? `| \`${slug}\` | Planned | Short one-line summary of ${slug}. | [features/${slug}.md](features/${slug}.md) |`
+    : `<!-- | \`auth\` | Planned | User sign-in and session rotation. | [features/auth.md](features/auth.md) | -->`;
+  const targets = [
+    { rel: "Product.md", content: `# ${projectName}\n\n## Vision\nDescribe the core problem this project solves and the target outcome in 2-3 sentences.\n\n## Target Users\n- Primary user or operator persona and what they accomplish.\n\n## Core Value\n- Key invariant or capability that must never regress.\n\n## Non-Goals\n- Explicitly out-of-scope features or abstractions to avoid.\n` },
+    { rel: "Principles.md", content: `# Engineering Principles\n\n> Keep rules short and actionable. Graduate recurring \`.tickets/memory.json\` lessons here or into mechanical checks.\n\n- Verify every change deterministically before marking work \`DONE\`.\n- Prefer mechanical checks (types, linters, contract tests) over prose documentation.\n- Keep diffs focused, bounded, and free of unsolicited scratch files or comment dumps.\n- Never weaken tests or suppress diagnostics to make a gate pass.\n- Escalate genuine product/UX trade-offs via \`NEEDS_DECISION\` with concrete options.\n` },
+    { rel: "Features.md", content: `# Features\n\n> Index of project features. Load \`features/<slug>.md\` only when working on a ticket for that feature.\n\n| Feature | Status | Summary | Doc |\n| --- | --- | --- | --- |\n${featureRow}\n` },
+  ];
+  if (slug) {
+    const title = slug.split(/[-_]+/).filter(Boolean).map((p) => p[0].toUpperCase() + p.slice(1)).join(" ");
+    targets.push({ rel: `features/${slug}.md`, content: `# ${title}\n\n## Justification\nWhy this feature exists and what user or operator problem it solves.\n\n## Statechart (Operator POV)\n\`\`\`mermaid\nstateDiagram-v2\n  [*] --> Idle\n  Idle --> Active : trigger\n  Active --> Done : verify\n  Active --> Error : fail\n  Error --> Idle : retry\n\`\`\`\n\n## Walkthrough\n1. Exercise the primary flow and confirm the expected state transition.\n2. Exercise the failure path and confirm clean recovery.\n\n## Gotchas\n- Record non-obvious invariants or edge cases discovered during implementation.\n` });
+  }
+  const created = [], skipped = [], overwritten = [];
+  for (const t of targets) {
+    const abs = path.join(workspaceRoot, t.rel);
+    const existed = fs.existsSync(abs);
+    if (existed && !flags.force) { skipped.push(t.rel); continue; }
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, t.content, "utf8");
+    (existed ? overwritten : created).push(t.rel);
+  }
+  const payload = { ok: true, workspace: workspaceRoot, created, skipped, overwritten };
+  if (flags.json) return printJson(payload);
+  console.log(`Knowledge scaffold — ${[created.length && `created: ${created.join(", ")}`, overwritten.length && `overwritten: ${overwritten.join(", ")}`, skipped.length && `skipped existing: ${skipped.join(", ")}`].filter(Boolean).join(" · ")}`);
 }
 
 function cmdSyncYanluo(workspaceRoot, flags) {
@@ -2084,10 +2243,15 @@ Commands:
       [--forbid_paths <paths>] [--ref <text>] [--force-done] [--cwd <dir>] [--json]
   complete <T-NNN> [--agent <id>] [--session-id <id>] [--notes <text>] [--ref <text>]
       [--walkthrough <text>] [--screenshot <img-path>] [--ui] [--review-verdict PASS]
+      [--reflect <lesson>] [--reflect-category pattern|principle|gotcha|verification]
       [--painpoint <text>] [--painpoint-verify <cmd>] [--timeout <sec>]
       [--require-walkthrough] [--skip-walkthrough] [--skip-screenshot] [--allow-new-docs]
       [--allow-comments] [--skip-diff-budget] [--allow-test-changes] [--skip-constraints]
       [--skip-yanluo] [--cwd <dir>] [--json]
+  memory [list|add|approve <MEM-NNN>|prune <MEM-NNN>|meditate]
+      [--text <lesson>] [--category pattern|principle|gotcha|verification] [--ticket <T-NNN>]
+      [--apply] [--prune-stale] [--stale-days <N>] [--all] [--cwd <dir>] [--json]
+  init-knowledge [--feature <slug>] [--force] [--cwd <dir>] [--json]
   sync-yanluo [--cwd <dir>] [--include-gaps] [--resolve-passing] [--dry-run] [--json]
 `);
 }
@@ -2131,6 +2295,12 @@ switch (command) {
     break;
   case "complete":
     cmdComplete(workspaceRoot, args, flags);
+    break;
+  case "memory":
+    cmdMemory(workspaceRoot, args, flags);
+    break;
+  case "init-knowledge":
+    cmdInitKnowledge(workspaceRoot, flags);
     break;
   case "sync-yanluo":
     cmdSyncYanluo(workspaceRoot, flags);

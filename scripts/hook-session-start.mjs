@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import {
   getTicketsFilePath,
@@ -20,7 +21,32 @@ import {
   isAgentStale,
   loadAgentsRegistry,
   loadInbox,
+  loadMemory,
 } from "./lib/agents.mjs";
+
+function inspectProjectKnowledge(workspaceRoot) {
+  const docs = ["Product.md", "Principles.md", "Features.md"].filter((f) => fs.existsSync(path.join(workspaceRoot, f)));
+  const slugs = new Set();
+  const hasFeaturesIndex = docs.includes("Features.md");
+  if (hasFeaturesIndex) {
+    try {
+      for (const rawLine of fs.readFileSync(path.join(workspaceRoot, "Features.md"), "utf8").split(/\r?\n/)) {
+        const t = rawLine.trim();
+        if (!t.startsWith("|")) continue;
+        const cols = t.replace(/^\|+|\|+$/g, "").split("|").map((c) => c.trim());
+        const slug = cols.length >= 3 ? cols[0].replace(/^`+|`+$/g, "").trim() : "";
+        if (slug && !/^feature$/i.test(slug) && !/^[-:\s]+$/.test(slug)) slugs.add(slug.toLowerCase());
+      }
+    } catch {}
+  }
+  try {
+    for (const e of fs.readdirSync(path.join(workspaceRoot, "features"), { withFileTypes: true })) {
+      if (e.isFile() && e.name.toLowerCase().endsWith(".md")) slugs.add(e.name.slice(0, -3).toLowerCase());
+    }
+  } catch {}
+  if (!hasFeaturesIndex && slugs.size > 0) docs.push("features/");
+  return { docs, hasFeaturesIndex, featureCount: slugs.size };
+}
 
 function main() {
   const payload = readStdinJson();
@@ -41,13 +67,18 @@ function main() {
   const yanluo = detectYanluo(workspaceRoot, config);
   const registry = loadAgentsRegistry(workspaceRoot, config);
   const inbox = loadInbox(workspaceRoot, config);
+  const memory = loadMemory(workspaceRoot, config);
+  const knowledge = inspectProjectKnowledge(workspaceRoot);
   const timeoutMin = config.agentLockTimeoutMin ?? 30;
   const activeAgents = registry.agents.filter(
     (a) => a.status !== "idle" && !isAgentStale(a, timeoutMin)
   );
   const pendingInbox = inbox.items.filter((it) => it.status === "pending");
+  const newMemoryCount = memory.items.filter((it) => it.status === "new").length;
+  const approvedMemoryCount = memory.items.filter((it) => it.status === "approved").length;
+  const activeMemoryCount = newMemoryCount + approvedMemoryCount;
 
-  if (!exists && !yanluo.detected && activeAgents.length === 0) {
+  if (!exists && !yanluo.detected && activeAgents.length === 0 && knowledge.docs.length === 0 && activeMemoryCount === 0) {
     process.stdout.write("{}\n");
     return;
   }
@@ -100,6 +131,18 @@ function main() {
     lines.push(`[ticket-tracker] Recent handovers: ${recent}`);
   }
 
+  if (knowledge.docs.length > 0) {
+    const featLabel = knowledge.featureCount === 1 ? "1 feature" : `${knowledge.featureCount} features`;
+    const suffix = knowledge.hasFeaturesIndex || knowledge.featureCount > 0
+      ? ` (${featLabel} — load features/<slug>.md only for your active ticket).` : ".";
+    lines.push(`[ticket-tracker] Project docs: ${knowledge.docs.join(", ")}${suffix}`);
+  }
+
+  if (activeMemoryCount > 0) {
+    const memParts = [approvedMemoryCount && `${approvedMemoryCount} approved`, newMemoryCount && `${newMemoryCount} [New]`].filter(Boolean);
+    lines.push(`[ticket-tracker] Curated memory: ${memParts.join(", ")} (review in yanluo tickets or tickets.mjs memory list).`);
+  }
+
   if (yanluo.detected) {
     const lastRun = readLastRun(yanluo);
     const parts = ["[ticket-tracker] Yanluo workspace detected"];
@@ -136,7 +179,7 @@ function main() {
     injectSteps: [
       {
         systemMessage: {
-          systemMessage: lines.join("\n"),
+          systemMessage: lines.slice(0, 8).join("\n"),
         },
       },
     ],

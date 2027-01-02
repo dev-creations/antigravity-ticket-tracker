@@ -68,7 +68,7 @@
   - `2027-01-02T04:42:10Z` · `agent-plugin-t004` · Implemented -uall diff expansion, unsolicited_markdown and comment_slop anti-slop gates, walkthrough and persisted UI screenshot proof (.tickets/proofs/<T-NNN>/), updated docs, and added regression tests (17/17 pass, strict plugin validation pass, independent P0 review PASS).
 
 ## T-005 · Add project knowledge scaffold, progressive disclosure, and reflect/meditate memory loop
-- **status:** OPEN
+- **status:** DONE
 - **priority:** P1
 - **source:** session
 - **goal:** Add tickets.mjs init-knowledge (scaffolding lean Product.md, Principles.md, Features.md, and features/<slug>.md), curated project memory (.tickets/memory.json with tickets.mjs memory list|add|approve|prune|meditate and [New] badges), and progressive-disclosure SessionStart injection (compact pointers + active agents with session_id + memory counts without context bloat).
@@ -76,7 +76,13 @@
 - **verify:** `node --test test/*.test.mjs && agy plugin validate --strict .`
 - **budget:** 60 min · diff <= 550 lines
 - **ref:** scripts/lib/agents.mjs · scripts/tickets.mjs · scripts/hook-session-start.mjs · test/ticket-tracker.test.mjs
-- **notes:** Pairs directly with Yanluo Factory UI Memory sidebar (inspired by Noodle reflect/meditate + @libhhv UI).
+- **proof:** verified_by=tickets.mjs:complete · exit=0 · 18.9s · diff=+495/-3 · walkthrough=ok · review=PASS · 2027-01-02T04:54:04.483Z
+- **notes:** Added tickets.mjs init-knowledge (Product.md/Principles.md/Features.md/features/<slug>.md matching Yanluo parser), curated memory.json reflect/approve/prune/meditate CLI + complete --reflect matching Yanluo MemoryEntry schema identically, progressive-disclosure SessionStart (<= 8 lines), rules/AGENTS.md rule 8, and regression tests (20/20 pass, strict validation pass, independent review PASS).
+- **log:**
+  - `2027-01-02T04:43:23Z` · `agent-plugin-t005` · Claimed T-005 to add init-knowledge scaffold, curated memory.json reflect/meditate CLI, and progressive-disclosure SessionStart.
+  - `2027-01-02T04:53:45Z` · `agent-plugin-t005` · Implemented init-knowledge scaffold, curated memory.json reflect/meditate loop matching Yanluo schema, progressive-disclosure SessionStart (<= 8 lines), rules/AGENTS.md update, and tests (20/20 pass, independent review PASS).
+  - `2027-01-02T04:54:04Z` · `agent-plugin-t005` · Walkthrough: Verified init-knowledge, memory reflect/approve/prune/meditate, and progressive-disclosure SessionStart via live CLI dogfooding, node --test (20/20 pass), and agy plugin validate --strict.
+  - `2027-01-02T04:54:04Z` · `agent-plugin-t005` · Added tickets.mjs init-knowledge (Product.md/Principles.md/Features.md/features/<slug>.md matching Yanluo parser), curated memory.json reflect/approve/prune/meditate CLI + complete --reflect matching Yanluo MemoryEntry schema identically, progressive-disclosure SessionStart (<= 8 lines), rules/AGENTS.md rule 8, and regression tests (20/20 pass, strict validation pass, independent review PASS).
 
 ## T-006 · Add /tickets-statechart and /tickets-audit-tests skills and release v0.4.0
 - **status:** OPEN

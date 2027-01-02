@@ -683,3 +683,140 @@ export function updateInboxItem(workspaceRoot, config, id, patch) {
     return item;
   });
 }
+
+export const VALID_MEMORY_CATEGORIES = ["principle", "pattern", "gotcha", "verification"];
+export const VALID_MEMORY_STATUSES = ["new", "approved", "pruned"];
+
+export function normalizeMemoryCategory(raw, fallback = "pattern") {
+  const norm = String(raw || "").trim().toLowerCase();
+  return VALID_MEMORY_CATEGORIES.includes(norm) ? norm : fallback;
+}
+
+const normalizeMemoryText = (text) =>
+  String(text || "").trim().toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+
+const memoryToken = (w) => (w.length >= 5 && w.endsWith("s") ? w.slice(0, -1) : w);
+
+function isNearDuplicateMemory(a, b) {
+  const na = normalizeMemoryText(a), nb = normalizeMemoryText(b);
+  if (!na || !nb) return false;
+  if (na === nb) return "exact";
+  const ta = new Set(na.split(" ").filter((w) => w.length >= 3).map(memoryToken));
+  const tb = new Set(nb.split(" ").filter((w) => w.length >= 3).map(memoryToken));
+  if (ta.size < 3 || tb.size < 3) return false;
+  let inter = 0;
+  for (const w of ta) if (tb.has(w)) inter++;
+  return inter / (ta.size + tb.size - inter) >= 0.72 ? "overlap" : false;
+}
+
+function nextMemoryId(items) {
+  let maxNum = 0;
+  for (const it of items) {
+    const m = /^MEM-(\d+)$/i.exec(String(it.id || ""));
+    if (m) maxNum = Math.max(maxNum, Number.parseInt(m[1], 10) || 0);
+  }
+  return `MEM-${String(maxNum + 1).padStart(3, "0")}`;
+}
+
+export function loadMemory(workspaceRoot, config) {
+  const data = readJsonOrDefault(path.join(getRuntimeDir(workspaceRoot, config), "memory.json"), {
+    schema_version: 1, updated_at: null, items: [],
+  });
+  if (!Array.isArray(data.items)) data.items = Array.isArray(data.entries) ? data.entries : [];
+  return data;
+}
+
+export function saveMemory(workspaceRoot, config, memory) {
+  const filePath = path.join(ensureRuntimeDir(workspaceRoot, config), "memory.json");
+  writeJsonAtomic(filePath, {
+    schema_version: 1, updated_at: new Date().toISOString(), items: Array.isArray(memory.items) ? memory.items : [],
+  });
+  return filePath;
+}
+
+export function addMemoryItem(workspaceRoot, config, { text, category = "pattern", sourceTicket = null }) {
+  const cleanText = String(text || "").trim().replace(/\s+/g, " ");
+  if (!cleanText) throw new Error("Memory text cannot be empty.");
+  const dir = ensureRuntimeDir(workspaceRoot, config);
+  const normText = normalizeMemoryText(cleanText);
+  const normCat = normalizeMemoryCategory(category, "pattern");
+  const ticketRef = typeof sourceTicket === "string" && sourceTicket.trim() ? sourceTicket.trim().toUpperCase() : null;
+  return withRuntimeLock(dir, () => {
+    const memory = loadMemory(workspaceRoot, config);
+    const existing = memory.items.find(
+      (it) => it.status !== "pruned" && (normText ? normalizeMemoryText(it.text) === normText : it.text.toLowerCase() === cleanText.toLowerCase())
+    );
+    if (existing) return { action: "existing", item: existing };
+    const nowIso = new Date().toISOString();
+    const item = {
+      id: nextMemoryId(memory.items), text: cleanText, category: normCat, status: "new",
+      source_ticket: ticketRef, created_at: nowIso, updated_at: nowIso,
+    };
+    memory.items.push(item);
+    saveMemory(workspaceRoot, config, memory);
+    return { action: "added", item };
+  });
+}
+
+export function updateMemoryItem(workspaceRoot, config, id, patch) {
+  const dir = ensureRuntimeDir(workspaceRoot, config);
+  const upperId = String(id || "").trim().toUpperCase();
+  return withRuntimeLock(dir, () => {
+    const memory = loadMemory(workspaceRoot, config);
+    const item = memory.items.find((it) => String(it.id).toUpperCase() === upperId);
+    if (!item) return null;
+    Object.assign(item, patch, { updated_at: new Date().toISOString() });
+    saveMemory(workspaceRoot, config, memory);
+    return item;
+  });
+}
+
+export function meditateMemory(workspaceRoot, config, { apply = false, pruneStale = false, staleDays = 14, nowMs = Date.now() } = {}) {
+  const validDays =
+    typeof staleDays === "number"
+      ? staleDays
+      : typeof staleDays === "string" && staleDays.trim() !== ""
+      ? Number(staleDays)
+      : NaN;
+  const thresholdMs = (Number.isFinite(validDays) && validDays >= 0 ? validDays : 14) * 86_400_000;
+  const run = () => {
+    const memory = loadMemory(workspaceRoot, config);
+    const active = memory.items
+      .map((item, index) => ({ item, index }))
+      .filter(({ item }) => item.status !== "pruned")
+      .sort((a, b) => (a.item.status === "approved" ? 0 : 1) - (b.item.status === "approved" ? 0 : 1) || a.index - b.index);
+    const kept = [], duplicates = [], stale = [], promotionCandidates = [], categoryCounts = {};
+    for (const { item } of active) {
+      const match = kept.find((k) => isNearDuplicateMemory(item.text, k.text));
+      if (match) duplicates.push({ id: item.id, duplicate_of: match.id, text: item.text, reason: isNearDuplicateMemory(item.text, match.text) });
+      else kept.push(item);
+    }
+    for (const item of kept) {
+      const cat = normalizeMemoryCategory(item.category, "pattern");
+      categoryCounts[cat] = (categoryCounts[cat] || 0) + 1;
+      if (item.status === "new") {
+        const ts = Date.parse(item.updated_at || item.created_at || "");
+        if (Number.isFinite(ts) && nowMs - ts >= thresholdMs) stale.push({ id: item.id, text: item.text, age_days: Math.floor((nowMs - ts) / 86_400_000) });
+      } else if (item.status === "approved" && (cat === "principle" || cat === "verification")) {
+        promotionCandidates.push({ id: item.id, text: item.text, category: cat, target: cat === "principle" ? "Principles.md" : "mechanical_check" });
+      }
+    }
+    const recurringCategories = Object.entries(categoryCounts).filter(([, c]) => c >= 2).sort((a, b) => b[1] - a[1])
+      .map(([category, count]) => ({ category, count, suggestion: category === "verification" || category === "gotcha" ? "mechanical_check" : "Principles.md" }));
+    const prunedIds = [];
+    if (apply) {
+      const toPrune = new Set([...duplicates.map((d) => d.id), ...(pruneStale ? stale.map((s) => s.id) : [])]);
+      const nowIso = new Date(nowMs).toISOString();
+      for (const item of memory.items) {
+        if (toPrune.has(item.id) && item.status !== "pruned") { item.status = "pruned"; item.updated_at = nowIso; prunedIds.push(item.id); }
+      }
+      if (prunedIds.length > 0) saveMemory(workspaceRoot, config, memory);
+    }
+    return {
+      applied: Boolean(apply), prunedIds, duplicates, stale, categoryCounts, recurringCategories,
+      promotionCandidates, activeCount: memory.items.filter((it) => it.status !== "pruned").length, totalCount: memory.items.length,
+    };
+  };
+  const dir = getRuntimeDir(workspaceRoot, config);
+  return apply && fs.existsSync(path.join(dir, "memory.json")) ? withRuntimeLock(dir, run) : run();
+}
