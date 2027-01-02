@@ -10,6 +10,9 @@ const DEFAULT_CONFIG = {
   sessionStartContext: true,
   stopReminder: true,
   requireCompleteProof: true,
+  antiSlopGates: true,
+  requireUiScreenshot: true,
+  requireWalkthrough: false,
   yanluo: {
     enabled: "auto",
     stopCheckGate: true,
@@ -170,6 +173,18 @@ export function loadConfig(workspaceRoot) {
     requireCompleteProof: parseBoolEnv(
       "TICKET_TRACKER_REQUIRE_PROOF",
       fileConfig.requireCompleteProof ?? DEFAULT_CONFIG.requireCompleteProof
+    ),
+    antiSlopGates: parseBoolEnv(
+      "TICKET_TRACKER_ANTI_SLOP",
+      fileConfig.antiSlopGates ?? DEFAULT_CONFIG.antiSlopGates
+    ),
+    requireUiScreenshot: parseBoolEnv(
+      "TICKET_TRACKER_REQUIRE_SCREENSHOT",
+      fileConfig.requireUiScreenshot ?? DEFAULT_CONFIG.requireUiScreenshot
+    ),
+    requireWalkthrough: parseBoolEnv(
+      "TICKET_TRACKER_REQUIRE_WALKTHROUGH",
+      fileConfig.requireWalkthrough ?? DEFAULT_CONFIG.requireWalkthrough
     ),
     yanluo: {
       enabled:

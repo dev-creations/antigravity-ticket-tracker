@@ -51,6 +51,7 @@ Use `../../scripts/tickets.mjs` relative to this `SKILL.md` file (`--cwd "<works
 4. **Implement within `constraints` and `budget`, logging milestones & painpoints:**
    - Never edit forbidden paths listed in `constraints` / `forbid_paths`.
    - Never weaken tests, add `.skip`/`.only`/`@ts-ignore`/`#[ignore]`, or soften Yanluo contracts (`@case`, `@http`, `@ui.action`, `@state`, `@story`, `@cleanup`).
+   - **Anti-slop discipline:** Do not drop unsolicited scratch `.md` files (stick to standard root docs or `features/`, `docs/`, `skills/`, `rules/`, `.github/`) or verbose prose comment blocks in code (executable Yanluo contracts and Rust `///`/`//!` docstrings are exempt). `complete` rejects both mechanically unless explicitly overridden (`--allow-new-docs` / `--allow-comments`).
    - Log concise **1–2 sentence** updates as you reach milestones or hit friction:
      ```bash
      # Progress update
@@ -80,22 +81,29 @@ Use `../../scripts/tickets.mjs` relative to this `SKILL.md` file (`--cwd "<works
      ```
    - Loop: edit → test → inspect output → fix (max 3 focused fix loops).
 
-5. **Independent Fresh Review (recommended for `P0`/`P1` tickets or diffs > 150 lines):**
+5. **Mandatory Self-Dogfooding Walkthrough & UI Screenshot Proof:**
+   - Play through the real workflow you built (CLI command, API flow, or rendered UI) and note any friction via `--painpoint`.
+   - Always pass `--walkthrough "<1-2 sentence summary of real steps verified>"` to `complete`.
+   - Whenever UI files change (`.tsx`, `.jsx`, `.html`, `.css`, `.vue`, `.svelte`, `*_live.ex`, `*.heex`) or `--ui` is set, capture a real screenshot (`.png`/`.jpg`/`.webp`) and pass `--screenshot <path>` — `complete` copies it into `.tickets/proofs/<T-NNN>/` so proof survives scratch cleanup.
+
+6. **Independent Fresh Review (recommended for `P0`/`P1` tickets or diffs > 150 lines):**
    - Delegate a **fresh read-only subagent** (e.g., `research`) that has **not** seen your implementation reasoning.
    - Give it **only**: the ticket text (`goal`, `constraints`, `verify`, `budget`) and the current `git diff`.
    - Ask it strictly for `PASS` or `FAIL` with up to 5 `file:line` items. Fix valid `FAIL` findings (max 2 review rounds).
 
-6. **Close deterministically via `complete` (never edit `DONE` by hand):**
-   `complete` executes all 5 verification gates, stamps `proof`, appends the final worklog line, releases the agent lock, and records the handover for other agents:
+7. **Close deterministically via `complete` (never edit `DONE` by hand):**
+   `complete` executes all verification, anti-slop, walkthrough, and UI screenshot gates, stamps `proof`, appends the walkthrough & final worklog lines, releases the agent lock, and records the handover:
    ```bash
    node "<plugin-root>/scripts/tickets.mjs" complete T-001 \
      --cwd "<workspace-root>" \
      --agent "<your-agent-id>" \
+     --walkthrough "Played through the real flow end-to-end and verified output." \
+     --screenshot "/path/to/proof.png" \
      --review-verdict PASS \
      --notes "Concise summary of what changed and what a reviewer should inspect first"
    ```
 
-7. **If blocked after 3 loops or needing a human decision — release & park honestly:**
+8. **If blocked after 3 loops or needing a human decision — release & park honestly:**
    ```bash
    node "<plugin-root>/scripts/tickets.mjs" release T-001 \
      --cwd "<workspace-root>" \

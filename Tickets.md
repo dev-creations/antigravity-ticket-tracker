@@ -51,7 +51,7 @@
   - `2027-01-02T04:29:17Z` · `agent-plugin-t003` · Added RESEARCH first-class status across parser, agents (researching phase), CLI (status/list/next --research/claim/release), SessionStart & Stop hooks, created anti-slop skills/tickets-research/SKILL.md, updated skills/tickets-list, skills/tickets-add, and rules/AGENTS.md, and added regression tests (15/15 pass, strict plugin validation pass, independent P1 review PASS).
 
 ## T-004 · Enforce mandatory walkthrough, UI screenshot proof, and anti-slop gates in complete
-- **status:** OPEN
+- **status:** DONE
 - **priority:** P0
 - **source:** session
 - **goal:** Extend tickets.mjs complete and verify.mjs to record/verify real self-dogfooding walkthrough proofs (--walkthrough) and persisted UI screenshot evidence (--screenshot stored under .tickets/proofs/<T-NNN>/), plus mechanical anti-slop checks flagging unsolicited new markdown files and excessive new code-comment blocks.
@@ -59,7 +59,13 @@
 - **verify:** `node --test test/*.test.mjs && agy plugin validate --strict .`
 - **budget:** 60 min · diff <= 500 lines
 - **ref:** scripts/lib/verify.mjs · scripts/tickets.mjs · skills/tickets-work/SKILL.md · rules/AGENTS.md
-- **notes:** Encodes mandatory agent self-playthrough + UI screenshot proof + no-comment/no-unsolicited-markdown discipline.
+- **proof:** verified_by=tickets.mjs:complete · exit=0 · 20.4s · diff=+442/-18 · walkthrough=ok · review=PASS · 2027-01-02T04:42:10.675Z
+- **notes:** Implemented -uall diff expansion, unsolicited_markdown and comment_slop anti-slop gates, walkthrough and persisted UI screenshot proof (.tickets/proofs/<T-NNN>/), updated docs, and added regression tests (17/17 pass, strict plugin validation pass, independent P0 review PASS).
+- **log:**
+  - `2027-01-02T04:30:14Z` · `agent-plugin-t004` · Claimed T-004 to implement walkthrough, UI screenshot proof, and anti-slop gates in complete.
+  - `2027-01-02T04:35:29Z` · `agent-plugin-t004` · Implemented -uall diff expansion, unsolicited_markdown and comment_slop gates, walkthrough and persisted UI screenshot proof, docs updates, and unit tests (17/17 pass, strict plugin validation pass).
+  - `2027-01-02T04:42:10Z` · `agent-plugin-t004` · Walkthrough: Verified anti-slop gates, persisted UI screenshot proof with magic-byte validation, walkthrough logging, and -uall diff tracking via node --test (17/17 pass) and agy plugin validate --strict.
+  - `2027-01-02T04:42:10Z` · `agent-plugin-t004` · Implemented -uall diff expansion, unsolicited_markdown and comment_slop anti-slop gates, walkthrough and persisted UI screenshot proof (.tickets/proofs/<T-NNN>/), updated docs, and added regression tests (17/17 pass, strict plugin validation pass, independent P0 review PASS).
 
 ## T-005 · Add project knowledge scaffold, progressive disclosure, and reflect/meditate memory loop
 - **status:** OPEN

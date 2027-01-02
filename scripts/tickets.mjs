@@ -34,11 +34,15 @@ import {
   runYanluoMapJson,
 } from "./lib/yanluo.mjs";
 import {
+  detectUiFiles,
   extractForbiddenPaths,
+  findUnsolicitedMarkdown,
   formatProofStamp,
   inspectGitDiff,
   matchForbiddenPaths,
   parseDiffBudget,
+  persistScreenshotProof,
+  resolveScreenshotSource,
   runVerifyCommand,
   stripSurroundingBackticks,
 } from "./lib/verify.mjs";
@@ -47,6 +51,7 @@ import {
   appendEvent,
   claimAgentTicket,
   computePathOverlaps,
+  ensureRuntimeDir,
   heartbeatAgent,
   isAgentStale,
   loadAgentsRegistry,
@@ -1549,6 +1554,39 @@ function cmdComplete(workspaceRoot, args, flags) {
     );
   }
 
+  // Gate 3b: Anti-slop checks (unsolicited markdown & prose comment dumps)
+  if (diff.isGitRepo && config.antiSlopGates) {
+    if (!flags["allow-new-docs"]) {
+      const unsolicitedMd = findUnsolicitedMarkdown(diff.newFiles, ticketsFileName);
+      if (unsolicitedMd.length > 0) {
+        failGate("unsolicited_markdown", `Unsolicited new markdown file(s): ${unsolicitedMd.join(", ")}. Keep docs in allowed root files or features/, docs/, skills/, rules/, .github/ (or pass --allow-new-docs).`, { files: unsolicitedMd });
+      }
+    }
+    if (!flags["allow-comments"] && diff.commentSlopSignals.length > 0) {
+      failGate("comment_slop", `Excessive non-contract comments detected: ${diff.commentSlopSignals.join("; ")}. Keep code self-documenting (or pass --allow-comments).`, { signals: diff.commentSlopSignals });
+    }
+  }
+
+  // Gate 3c: Self-dogfooding walkthrough check
+  const walkthrough = typeof flags.walkthrough === "string" ? flags.walkthrough.trim() : "";
+  const requireWalkthrough = (Boolean(config.requireWalkthrough) || Boolean(flags["require-walkthrough"])) && !flags["skip-walkthrough"];
+  if ((requireWalkthrough && !walkthrough) || (flags.walkthrough !== undefined && !walkthrough)) {
+    failGate("walkthrough", 'Self-dogfooding walkthrough required. Play through the workflow and pass --walkthrough "<1-2 sentences of steps verified>".');
+  }
+
+  // Gate 3d: UI screenshot proof check
+  const uiFiles = diff.isGitRepo ? detectUiFiles(diff.touchedFiles) : [];
+  const isUiTicket = Boolean(flags.ui) || uiFiles.length > 0;
+  const requireScreenshot = Boolean(config.requireUiScreenshot) && isUiTicket && !flags["skip-screenshot"];
+  let screenshotSource = null;
+  if (flags.screenshot !== undefined) {
+    const resolvedShot = resolveScreenshotSource(flags.screenshot, workspaceRoot);
+    if (!resolvedShot.ok) failGate("ui_screenshot", resolvedShot.error);
+    screenshotSource = resolvedShot;
+  } else if (requireScreenshot) {
+    failGate("ui_screenshot", `UI changes (${uiFiles.slice(0, 5).join(", ") || "--ui"}) require persisted screenshot proof. Pass --screenshot <path-to-png|jpg|webp> (or --skip-screenshot).`, { uiFiles });
+  }
+
   // Gate 4: Execute the ticket's deterministic verify command
   const timeoutSec = flags.timeout ? Number.parseInt(String(flags.timeout), 10) : 300;
   const timeoutMs =
@@ -1598,12 +1636,19 @@ function cmdComplete(workspaceRoot, args, flags) {
       ? flags["review-verdict"].trim().toUpperCase()
       : null;
 
+  let screenshotProof = null;
+  if (screenshotSource) {
+    screenshotProof = persistScreenshotProof(screenshotSource.srcPath, ensureRuntimeDir(workspaceRoot, config), ticket.id, workspaceRoot);
+  }
+
   const proof = formatProofStamp({
     source: "tickets.mjs:complete",
     exitCode: 0,
     durationMs: verifyRes.durationMs,
     diff,
     yanluoChecked,
+    walkthrough: Boolean(walkthrough),
+    screenshot: screenshotProof ? screenshotProof.filename : null,
     reviewVerdict,
   });
 
@@ -1654,7 +1699,13 @@ function cmdComplete(workspaceRoot, args, flags) {
       ? flags.notes.trim()
       : `Verified (${(verifyRes.durationMs / 1000).toFixed(1)}s) and completed ${ticket.id}.`;
 
-  if (hasAgentContext || (ticket.logs && ticket.logs.length > 0) || flags.painpoint) {
+  const hadLogs = Boolean(ticket.logs && ticket.logs.length > 0);
+  if (walkthrough) {
+    ticket.logs = Array.isArray(ticket.logs) ? ticket.logs : [];
+    ticket.logs.push(parseLogLine(formatLogLine({ agent: identity.id, summary: `Walkthrough: ${walkthrough}` })));
+  }
+
+  if (hasAgentContext || hadLogs || flags.painpoint) {
     ticket.logs = Array.isArray(ticket.logs) ? ticket.logs : [];
     ticket.logs.push(
       parseLogLine(
@@ -1671,8 +1722,9 @@ function cmdComplete(workspaceRoot, args, flags) {
 
   saveTicketsFile(filePath, doc);
 
+  let relRes = null;
   if (hasAgentContext) {
-    const relRes = releaseAgentTicket(workspaceRoot, config, {
+    relRes = releaseAgentTicket(workspaceRoot, config, {
       agent: identity.id,
       label: identity.label,
       color: identity.color,
@@ -1683,18 +1735,22 @@ function cmdComplete(workspaceRoot, args, flags) {
       summary: completionSummary,
       touchedFiles: diff.isGitRepo ? diff.touchedFiles : [],
     });
+  }
+  if (hasAgentContext || screenshotProof) {
     appendEvent(workspaceRoot, config, {
       type: "complete",
       agent_id: identity.id,
       agent_label: identity.label,
       agent_color: identity.color,
-      session_id: relRes.handover?.session_id ?? sessionId,
+      session_id: relRes?.handover?.session_id ?? sessionId,
       ticket_id: ticket.id,
       ticket_title: ticket.title,
       from_status: prevStatus,
       to_status: "DONE",
       duration_ms: verifyRes.durationMs,
       summary: completionSummary,
+      ...(walkthrough ? { walkthrough } : {}),
+      ...(screenshotProof ? { proof_screenshot: screenshotProof.relPath } : {}),
     });
   }
 
@@ -1704,6 +1760,8 @@ function cmdComplete(workspaceRoot, args, flags) {
     ticket,
     ticketsFile: filePath,
     proof,
+    walkthrough: walkthrough || null,
+    proof_screenshot: screenshotProof ? screenshotProof.relPath : null,
     verify: {
       command: verifyRes.command,
       exitCode: 0,
@@ -1725,6 +1783,9 @@ function cmdComplete(workspaceRoot, args, flags) {
   } else {
     console.log(`Completed ${ticket.id} [DONE] · ${ticket.title}`);
     console.log(`  proof: ${proof}`);
+    if (screenshotProof) {
+      console.log(`  screenshot: ${screenshotProof.relPath}`);
+    }
   }
 }
 
@@ -2022,8 +2083,10 @@ Commands:
       [--goal <text>] [--verify <cmd>] [--outcome <text>] [--constraints <text>]
       [--forbid_paths <paths>] [--ref <text>] [--force-done] [--cwd <dir>] [--json]
   complete <T-NNN> [--agent <id>] [--session-id <id>] [--notes <text>] [--ref <text>]
-      [--review-verdict PASS] [--painpoint <text>] [--painpoint-verify <cmd>]
-      [--timeout <sec>] [--skip-diff-budget] [--allow-test-changes] [--skip-constraints]
+      [--walkthrough <text>] [--screenshot <img-path>] [--ui] [--review-verdict PASS]
+      [--painpoint <text>] [--painpoint-verify <cmd>] [--timeout <sec>]
+      [--require-walkthrough] [--skip-walkthrough] [--skip-screenshot] [--allow-new-docs]
+      [--allow-comments] [--skip-diff-budget] [--allow-test-changes] [--skip-constraints]
       [--skip-yanluo] [--cwd <dir>] [--json]
   sync-yanluo [--cwd <dir>] [--include-gaps] [--resolve-passing] [--dry-run] [--json]
 `);

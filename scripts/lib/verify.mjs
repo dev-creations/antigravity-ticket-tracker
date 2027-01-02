@@ -5,6 +5,29 @@ import { execFileSync, execSync } from "node:child_process";
 const TEST_FILE_RE =
   /(?:^|\/)(?:__tests__|tests?|specs?)\/|\.(?:test|spec)\.[a-z0-9]+$/i;
 
+const UI_FILE_RE = /(?:\.(?:tsx|jsx|html|css|vue|svelte|heex)|_live\.ex)$/i;
+const IMAGE_EXT_RE = /\.(?:png|jpe?g|webp)$/i;
+const NON_CODE_FILE_RE =
+  /\.(?:md|markdown|txt|json|jsonc|lock|svg|png|jpe?g|webp|gif|ico|csv)$/i;
+const CONTRACT_ANNOTATION_RE =
+  /@(?:case|http|ui\.[a-z0-9_.-]*|state|always|eventually|story|cleanup|effect|param|returns|throws|assumes)\b/i;
+const LICENSE_COMMENT_RE =
+  /\b(?:SPDX-License-Identifier|Copyright\b|All rights reserved|Licensed under)\b/i;
+const RUST_DOC_RE = /^\/\/(?:\/(?!\/)|!)/;
+const HASH_DIRECTIVE_RE =
+  /^#(?:!|\[|include\b|define\b|ifdef\b|ifndef\b|if\b|else\b|elif\b|endif\b|pragma\b|undef\b|error\b|warning\b|region\b|endregion\b|line\b)/i;
+const HASH_COMMENT_FILE_RE =
+  /(?:\.(?:py|pyw|rb|sh|bash|zsh|fish|pl|pm|r|yaml|yml|toml|ini|cfg|conf|tf|tfvars|hcl|nix|ex|exs|cr|mk|cmake|ps1|psm1|dockerfile)|(?:^|\/)(?:Makefile|Dockerfile))$/i;
+const DASH_COMMENT_FILE_RE = /\.(?:sql|lua|hs|elm|ada|vhd|vhdl)$/i;
+
+const ALLOWED_ROOT_MD = new Set([
+  "tickets.md", "product.md", "principles.md", "features.md", "readme.md",
+  "changelog.md", "agents.md", "gemini.md", "claude.md", "contributing.md", "license.md",
+]);
+const ALLOWED_MD_DIRS = ["features/", "docs/", "skills/", "rules/", ".github/", ".tickets/", ".yanluo/"];
+const COMMENT_SLOP_MIN_LINES = 25;
+const COMMENT_SLOP_MAX_RATIO = 0.35;
+
 const WEAKENING_ADDED_PATTERNS = [
   { label: "skipped test (.skip)", re: /\b(?:test|it|describe|suite)\.skip\s*\(/ },
   { label: "focused test (.only)", re: /\b(?:test|it|describe|suite)\.only\s*\(/ },
@@ -121,6 +144,134 @@ export function matchForbiddenPaths(changedFiles, forbiddenPatterns) {
   return violations;
 }
 
+export function findUnsolicitedMarkdown(newFiles, ticketsFileName = "Tickets.md") {
+  if (!Array.isArray(newFiles)) return [];
+  const normTickets = String(ticketsFileName || "Tickets.md").replace(/\\/g, "/").toLowerCase();
+  return newFiles.reduce((out, file) => {
+    const norm = String(file || "").replace(/\\/g, "/").replace(/^\.\//, "");
+    const lower = norm.toLowerCase();
+    if (!lower.endsWith(".md") || lower === normTickets || lower.endsWith(`/${normTickets}`)) return out;
+    const allowed = !lower.includes("/")
+      ? ALLOWED_ROOT_MD.has(lower)
+      : ALLOWED_MD_DIRS.some((dir) => lower.startsWith(dir));
+    if (!allowed) out.push(norm);
+    return out;
+  }, []);
+}
+
+export function detectUiFiles(touchedFiles) {
+  if (!Array.isArray(touchedFiles)) return [];
+  return touchedFiles.filter((file) => {
+    const norm = String(file || "").replace(/\\/g, "/");
+    return !TEST_FILE_RE.test(norm) && UI_FILE_RE.test(norm);
+  });
+}
+
+function hasValidImageHeader(filePath, ext) {
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buf = Buffer.alloc(12);
+    const n = fs.readSync(fd, buf, 0, 12, 0);
+    if (ext === ".png") {
+      return n >= 8 && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a;
+    }
+    if (ext === ".jpg" || ext === ".jpeg") return n >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    if (ext === ".webp") return n >= 12 && buf.toString("ascii", 0, 4) === "RIFF" && buf.toString("ascii", 8, 12) === "WEBP";
+    return false;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function resolveScreenshotSource(rawPath, workspaceRoot) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) {
+    return { ok: false, error: "--screenshot requires an image path (.png, .jpg, .jpeg, .webp)." };
+  }
+  const trimmed = rawPath.trim();
+  const candidates = path.isAbsolute(trimmed)
+    ? [trimmed]
+    : [path.resolve(workspaceRoot, trimmed), path.resolve(process.cwd(), trimmed)];
+  const resolved = candidates.find((p) => fs.existsSync(p)) || candidates[0];
+  if (!IMAGE_EXT_RE.test(resolved)) {
+    return { ok: false, error: `Unsupported screenshot format "${path.basename(resolved)}". Use .png, .jpg, .jpeg, or .webp.` };
+  }
+  if (!fs.existsSync(resolved)) return { ok: false, error: `Screenshot file not found: ${trimmed}` };
+  try {
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile() || stat.size === 0) return { ok: false, error: `Screenshot path must be a non-empty file: ${trimmed}` };
+    const ext = path.extname(resolved).toLowerCase();
+    if (!hasValidImageHeader(resolved, ext)) {
+      return { ok: false, error: `Screenshot file "${path.basename(resolved)}" does not have a valid ${ext.slice(1).toUpperCase()} header.` };
+    }
+  } catch {
+    return { ok: false, error: `Cannot read screenshot file: ${trimmed}` };
+  }
+  return { ok: true, srcPath: resolved, filename: path.basename(resolved) };
+}
+
+export function persistScreenshotProof(srcPath, runtimeDir, ticketId, workspaceRoot) {
+  const proofsDir = path.join(runtimeDir, "proofs", ticketId);
+  fs.mkdirSync(proofsDir, { recursive: true });
+  const filename = path.basename(srcPath);
+  const destPath = path.join(proofsDir, filename);
+  const norm = (p) => (process.platform === "win32" ? p.toLowerCase() : p);
+  let sameFile = norm(path.resolve(srcPath)) === norm(path.resolve(destPath));
+  if (!sameFile && fs.existsSync(destPath)) {
+    try {
+      sameFile = norm(fs.realpathSync(srcPath)) === norm(fs.realpathSync(destPath));
+    } catch {
+      // Fall back to copy.
+    }
+  }
+  if (!sameFile) fs.copyFileSync(srcPath, destPath);
+  return { destPath, relPath: path.relative(workspaceRoot, destPath).replace(/\\/g, "/"), filename };
+}
+
+function isExemptComment(t) {
+  return CONTRACT_ANNOTATION_RE.test(t) || LICENSE_COMMENT_RE.test(t);
+}
+
+function classifyAddedCodeLine(rawLine, state, filePath = "") {
+  const t = rawLine.trim();
+  if (!t) return "blank";
+  if (state.inBlock) {
+    if (isExemptComment(t)) state.inExemptBlock = true;
+    if (t.includes("*/")) {
+      const exempt = state.inExemptBlock;
+      state.inBlock = false;
+      state.inExemptBlock = false;
+      if (t.slice(t.indexOf("*/") + 2).trim()) return "code";
+      return exempt || t === "*/" || t === "**/" ? "excluded" : "comment";
+    }
+    return state.inExemptBlock || t === "*" ? "excluded" : "comment";
+  }
+  if (t.startsWith("/*")) {
+    const isJsDoc = t.startsWith("/**") && !t.startsWith("/***");
+    const exempt = isJsDoc || isExemptComment(t);
+    if (t.includes("*/")) {
+      if (t.slice(t.indexOf("*/") + 2).trim()) return "code";
+      return exempt ? "excluded" : "comment";
+    }
+    state.inBlock = true;
+    state.inExemptBlock = exempt;
+    return exempt ? "excluded" : "comment";
+  }
+  if (t.startsWith("//")) return RUST_DOC_RE.test(t) || isExemptComment(t) ? "excluded" : "comment";
+  if (t.startsWith("#") && HASH_COMMENT_FILE_RE.test(filePath)) {
+    return HASH_DIRECTIVE_RE.test(t) || isExemptComment(t) ? "excluded" : "comment";
+  }
+  if (/^--(?:\s|$)/.test(t) && DASH_COMMENT_FILE_RE.test(filePath)) {
+    return isExemptComment(t) ? "excluded" : "comment";
+  }
+  return "code";
+}
+
+function formatCommentSlopSignal(file, commentLines, codeLines) {
+  const total = commentLines + codeLines;
+  if (commentLines < COMMENT_SLOP_MIN_LINES || total === 0 || commentLines / total <= COMMENT_SLOP_MAX_RATIO) return null;
+  return `${file}: added ${commentLines} non-contract comment lines (${Math.round((commentLines / total) * 100)}% of ${total} added lines)`;
+}
+
 function isIgnoredForDiffMetrics(filePath, ticketsFileName) {
   const norm = filePath.replace(/\\/g, "/").toLowerCase();
   const normTickets = ticketsFileName.replace(/\\/g, "/").toLowerCase();
@@ -158,20 +309,23 @@ export function inspectGitDiff(workspaceRoot, ticketsFileName = "Tickets.md") {
     deletedLines: 0,
     totalChangedLines: 0,
     touchedFiles: [],
+    newFiles: [],
     testWeakeningSignals: [],
+    commentSlopSignals: [],
   };
 
   if (!workspaceRoot) return empty;
 
   let statusOut = "";
   try {
-    statusOut = safeGit(["status", "--porcelain"], workspaceRoot, 3000);
+    statusOut = safeGit(["status", "--porcelain", "-uall"], workspaceRoot, 3000);
   } catch {
     return empty;
   }
 
   const hasHead = hasGitHead(workspaceRoot);
   const touchedSet = new Set();
+  const newFilesSet = new Set();
   const untrackedFiles = [];
 
   for (const rawLine of statusOut.split(/\r?\n/)) {
@@ -182,12 +336,18 @@ export function inspectGitDiff(workspaceRoot, ticketsFileName = "Tickets.md") {
     filePart = filePart.replace(/^"|"$/g, "").replace(/\\/g, "/");
     if (isIgnoredForDiffMetrics(filePart, ticketsFileName)) continue;
     touchedSet.add(filePart);
-    if (xy === "??") untrackedFiles.push(filePart);
+    if (xy === "??") {
+      untrackedFiles.push(filePart);
+      newFilesSet.add(filePart);
+    } else if ((xy[0] === "A" && xy[1] !== "D") || xy === " A") {
+      newFilesSet.add(filePart);
+    }
   }
 
   let addedLines = 0;
   let deletedLines = 0;
   const testWeakeningSignals = [];
+  const commentSlopSignals = [];
 
   // 1. Tracked diff stats via `git diff --numstat HEAD` (or `--cached` if no HEAD yet).
   try {
@@ -211,27 +371,47 @@ export function inspectGitDiff(workspaceRoot, ticketsFileName = "Tickets.md") {
     // Ignore numstat error.
   }
 
-  // 2. Count lines in untracked non-ignored files so new files count toward diff budget.
+  // 2. Count lines & check comment slop in untracked non-ignored files.
   for (const rel of untrackedFiles) {
     try {
       const full = path.join(workspaceRoot, rel);
       const stat = fs.statSync(full);
       if (!stat.isFile() || stat.size > 1_000_000) continue;
       const content = fs.readFileSync(full, "utf8");
-      const lines = content ? content.split(/\r?\n/).length : 0;
-      addedLines += lines;
+      const trimmedContent = content.replace(/\r?\n$/, "");
+      const fileLines = trimmedContent ? trimmedContent.split(/\r?\n/) : [];
+      addedLines += fileLines.length;
+      if (!TEST_FILE_RE.test(rel) && !NON_CODE_FILE_RE.test(rel)) {
+        const state = { inBlock: false, inExemptBlock: false };
+        let comments = 0;
+        let code = 0;
+        for (const l of fileLines) {
+          const kind = classifyAddedCodeLine(l, state, rel);
+          if (kind === "comment") comments++;
+          else if (kind === "code") code++;
+        }
+        const sig = formatCommentSlopSignal(rel, comments, code);
+        if (sig) commentSlopSignals.push(sig);
+      }
     } catch {
       // Ignore unreadable files.
     }
   }
 
-  // 3. Scan unified diff for test-weakening / suppression patterns.
-  if (hasHead) {
+  // 3. Scan unified diff for test-weakening / suppression & comment-slop patterns.
+  if (touchedSet.size > 0) {
     try {
-      const patch = safeGit(["diff", "-U0", "HEAD"], workspaceRoot, 6000);
+      const patch = safeGit(
+        hasHead ? ["diff", "-U0", "HEAD"] : ["diff", "-U0", "--cached"],
+        workspaceRoot,
+        6000
+      );
       let currentFile = "";
       let testAssertionsAdded = 0;
       let testAssertionsRemoved = 0;
+      let fileComments = 0;
+      let fileCode = 0;
+      let commentState = { inBlock: false, inExemptBlock: false };
       const fileSignals = new Set();
 
       const flushTestFile = () => {
@@ -245,14 +425,30 @@ export function inspectGitDiff(workspaceRoot, ticketsFileName = "Tickets.md") {
             `${currentFile}: removed ${testAssertionsRemoved} assertion line(s) while adding only ${testAssertionsAdded}`
           );
         }
+        if (currentFile && !TEST_FILE_RE.test(currentFile) && !NON_CODE_FILE_RE.test(currentFile)) {
+          const sig = formatCommentSlopSignal(currentFile, fileComments, fileCode);
+          if (sig) commentSlopSignals.push(sig);
+        }
         testAssertionsAdded = 0;
         testAssertionsRemoved = 0;
+        fileComments = 0;
+        fileCode = 0;
+        commentState = { inBlock: false, inExemptBlock: false };
       };
 
       for (const line of patch.split(/\r?\n/)) {
         if (line.startsWith("+++ b/")) {
           flushTestFile();
           currentFile = line.slice(6).replace(/\\/g, "/");
+          continue;
+        }
+        if (line.startsWith("+++ /dev/null")) {
+          flushTestFile();
+          currentFile = "";
+          continue;
+        }
+        if (line.startsWith("@@ ")) {
+          commentState = { inBlock: false, inExemptBlock: false };
           continue;
         }
         if (
@@ -275,6 +471,10 @@ export function inspectGitDiff(workspaceRoot, ticketsFileName = "Tickets.md") {
           }
           if (TEST_FILE_RE.test(currentFile) && ASSERTION_LINE_RE.test(added)) {
             testAssertionsAdded++;
+          } else if (!TEST_FILE_RE.test(currentFile) && !NON_CODE_FILE_RE.test(currentFile)) {
+            const kind = classifyAddedCodeLine(added, commentState, currentFile);
+            if (kind === "comment") fileComments++;
+            else if (kind === "code") fileCode++;
           }
         } else if (line.startsWith("-") && !line.startsWith("---")) {
           const removed = line.slice(1);
@@ -296,7 +496,9 @@ export function inspectGitDiff(workspaceRoot, ticketsFileName = "Tickets.md") {
     deletedLines,
     totalChangedLines: addedLines + deletedLines,
     touchedFiles: Array.from(touchedSet),
+    newFiles: Array.from(newFilesSet),
     testWeakeningSignals,
+    commentSlopSignals,
   };
 }
 
@@ -340,6 +542,8 @@ export function formatProofStamp({
   durationMs = null,
   diff = null,
   yanluoChecked = false,
+  walkthrough = false,
+  screenshot = null,
   reviewVerdict = null,
 }) {
   const parts = [`verified_by=${source}`, `exit=${exitCode}`];
@@ -351,6 +555,12 @@ export function formatProofStamp({
   }
   if (yanluoChecked) {
     parts.push("yanluo=ok");
+  }
+  if (walkthrough) {
+    parts.push("walkthrough=ok");
+  }
+  if (screenshot) {
+    parts.push(`screenshot=${screenshot}`);
   }
   if (reviewVerdict) {
     parts.push(`review=${String(reviewVerdict).toUpperCase()}`);

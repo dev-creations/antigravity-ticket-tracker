@@ -1337,3 +1337,131 @@ test("RESEARCH status round-trips, sorts in triage order, supports next --resear
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("anti-slop gates block unsolicited markdown and prose comment dumps while allowing contracts, docstrings, and overrides", () => {
+  const dir = mkTempDir("anti-slop");
+  const passCmd = `\`"${process.execPath}" -e "process.exit(0)"\``;
+  try {
+    initGitRepo(dir);
+    runCli(["add", "--cwd", dir, "--title", "Verify anti-slop gates", "--verify", passCmd]);
+
+    // 1. Unsolicited root markdown blocks; allowed features/ doc passes; --allow-new-docs & env opt-out bypass
+    fs.writeFileSync(path.join(dir, "SCRATCH_PLAN.md"), "# Scratch\n");
+    const mdFail = JSON.parse(runCliExpectFail(["complete", "T-001", "--cwd", dir, "--json"]).stdout);
+    assert.equal(mdFail.gate, "unsolicited_markdown");
+    assert.deepEqual(mdFail.files, ["SCRATCH_PLAN.md"]);
+
+    // --allow-new-docs overrides unsolicited_markdown (test on T-002 so T-001 stays open)
+    runCli(["add", "--cwd", dir, "--title", "Allow new docs override", "--verify", passCmd]);
+    const mdOverride = JSON.parse(runCli(["complete", "T-002", "--cwd", dir, "--allow-new-docs", "--json"]));
+    assert.equal(mdOverride.ok, true);
+
+    // Env opt-out also bypasses unsolicited_markdown
+    runCli(["add", "--cwd", dir, "--title", "Env opt-out anti-slop", "--verify", passCmd]);
+    assert.equal(JSON.parse(runCli(["complete", "T-003", "--cwd", dir, "--json"], { TICKET_TRACKER_ANTI_SLOP: "off" })).ok, true);
+
+    // Remove scratch file and add an allowed features/ doc -> passes without override
+    fs.unlinkSync(path.join(dir, "SCRATCH_PLAN.md"));
+    fs.mkdirSync(path.join(dir, "features"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "features", "new-feature.md"), "# New Feature\n");
+
+    // 2. Comment slop: 30 prose comment lines in index.js -> blocked
+    const proseLines = Array.from({ length: 30 }, (_, i) => `// verbose comment line ${i + 1}`);
+    fs.writeFileSync(path.join(dir, "index.js"), `${proseLines.join("\n")}\nexport const x = 2;\n`);
+    const slopFail = JSON.parse(runCliExpectFail(["complete", "T-001", "--cwd", dir, "--json"]).stdout);
+    assert.equal(slopFail.gate, "comment_slop");
+
+    // --allow-comments overrides comment_slop
+    runCli(["add", "--cwd", dir, "--title", "Allow comments override", "--verify", passCmd]);
+    assert.equal(JSON.parse(runCli(["complete", "T-004", "--cwd", dir, "--allow-comments", "--json"])).ok, true);
+
+    // 3. Yanluo @case/@story/@ui.click annotations, Rust /// docstrings, multi-line JSDoc, and CSS #id selectors are exempt
+    const yanluoLines = Array.from({ length: 30 }, (_, i) =>
+      i % 3 === 0 ? `// @story Flow ${i}` : i % 3 === 1 ? `// @ui.click #btn-${i}` : `// @case ok-${i} -> 200`
+    );
+    const jsDocLines = ["/**", ...Array.from({ length: 28 }, (_, i) => ` * JSDoc line ${i + 1}`), " */"];
+    fs.writeFileSync(path.join(dir, "index.js"), `${yanluoLines.join("\n")}\n${jsDocLines.join("\n")}\nexport const x = 3;\n`);
+    const rustDocLines = Array.from({ length: 30 }, (_, i) => (i === 0 ? "//! Module doc" : `/// Public doc line ${i}`));
+    fs.writeFileSync(path.join(dir, "lib.rs"), `${rustDocLines.join("\n")}\npub fn run() {}\n`);
+    const cssIds = Array.from({ length: 30 }, (_, i) => `#el-${i} { color: red; }`);
+    fs.writeFileSync(path.join(dir, "app.css"), `${cssIds.join("\n")}\n`);
+
+    const cleanDone = JSON.parse(runCli(["complete", "T-001", "--cwd", dir, "--skip-screenshot", "--json"]));
+    assert.equal(cleanDone.ok, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("UI changes require persisted screenshot proof, walkthrough stamps proof & logs, and -uall counts untracked dirs", () => {
+  const dir = mkTempDir("ui-walkthrough");
+  const scratchDir = mkTempDir("scratch-shots");
+  const passCmd = `\`"${process.execPath}" -e "process.exit(0)"\``;
+  try {
+    initGitRepo(dir);
+    runCli(["add", "--cwd", dir, "--title", "Build hero view", "--budget", "30 min · diff <= 10 lines", "--verify", passCmd]);
+
+    // 1. -uall expands files inside a brand-new untracked directory toward diff_budget
+    fs.mkdirSync(path.join(dir, "newpkg"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "newpkg", "bulk.js"),
+      Array.from({ length: 15 }, (_, i) => `export const n${i} = ${i};`).join("\n") + "\n"
+    );
+    const dirBudgetFail = JSON.parse(runCliExpectFail(["complete", "T-001", "--cwd", dir, "--json"]).stdout);
+    assert.equal(dirBudgetFail.gate, "diff_budget");
+    fs.rmSync(path.join(dir, "newpkg"), { recursive: true, force: true });
+
+    // 2. UI test file alone does NOT require screenshot, but real .tsx / .html UI file DOES
+    fs.writeFileSync(path.join(dir, "Hero.test.tsx"), "export const ok = true;\n");
+    runCli(["add", "--cwd", dir, "--title", "UI test only", "--verify", passCmd]);
+    assert.equal(JSON.parse(runCli(["complete", "T-002", "--cwd", dir, "--json"])).ok, true);
+
+    fs.writeFileSync(path.join(dir, "page.html"), "<main><h1>Hello</h1></main>\n");
+    const shotMissing = JSON.parse(runCliExpectFail(["complete", "T-001", "--cwd", dir, "--json"]).stdout);
+    assert.equal(shotMissing.gate, "ui_screenshot");
+    assert.deepEqual(shotMissing.uiFiles, ["page.html"]);
+
+    // Reject non-image extension, spoofed PNG header, and blank/missing --walkthrough
+    const badShot = path.join(scratchDir, "notes.txt");
+    fs.writeFileSync(badShot, "not an image");
+    assert.equal(JSON.parse(runCliExpectFail(["complete", "T-001", "--cwd", dir, "--screenshot", badShot, "--json"]).stdout).gate, "ui_screenshot");
+    const fakePng = path.join(scratchDir, "fake.png");
+    fs.writeFileSync(fakePng, "not-a-real-png");
+    assert.equal(JSON.parse(runCliExpectFail(["complete", "T-001", "--cwd", dir, "--screenshot", fakePng, "--json"]).stdout).gate, "ui_screenshot");
+
+    const tempPng = path.join(scratchDir, "hero-proof.png");
+    fs.writeFileSync(tempPng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    assert.equal(JSON.parse(runCliExpectFail(["complete", "T-001", "--cwd", dir, "--require-walkthrough", "--screenshot", tempPng, "--json"]).stdout).gate, "walkthrough");
+    assert.equal(JSON.parse(runCliExpectFail(["complete", "T-001", "--cwd", dir, "--walkthrough", "   ", "--screenshot", tempPng, "--json"]).stdout).gate, "walkthrough");
+
+    // 3. Passing --screenshot + --walkthrough persists proof into .tickets/proofs/T-001/, stamps proof & logs & events
+    const completed = JSON.parse(
+      runCli([
+        "complete", "T-001", "--cwd", dir, "--require-walkthrough",
+        "--walkthrough", "Opened page.html and verified hero heading renders cleanly.",
+        "--screenshot", tempPng, "--json",
+      ])
+    );
+    assert.equal(completed.ok, true);
+    assert.match(completed.proof, /walkthrough=ok/);
+    assert.match(completed.proof, /screenshot=hero-proof\.png/);
+    assert.equal(completed.proof_screenshot, ".tickets/proofs/T-001/hero-proof.png");
+    assert.ok(completed.ticket.logs.some((l) => /Walkthrough: Opened page\.html/.test(l.summary)));
+
+    // Delete original temp screenshot -> persisted proof inside .tickets/proofs/T-001/ survives!
+    fs.unlinkSync(tempPng);
+    const persistedPath = path.join(dir, ".tickets", "proofs", "T-001", "hero-proof.png");
+    assert.ok(fs.existsSync(persistedPath));
+    assert.equal(fs.statSync(persistedPath).size, 8);
+
+    const events = fs.readFileSync(path.join(dir, ".tickets", "events.jsonl"), "utf8").trim().split(/\r?\n/).map((l) => JSON.parse(l));
+    assert.equal(events.at(-1).proof_screenshot, ".tickets/proofs/T-001/hero-proof.png");
+
+    // --skip-screenshot bypasses screenshot requirement on UI changes
+    runCli(["add", "--cwd", dir, "--title", "Non-visual html tweak", "--verify", passCmd]);
+    assert.equal(JSON.parse(runCli(["complete", "T-003", "--cwd", dir, "--skip-screenshot", "--json"])).ok, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(scratchDir, { recursive: true, force: true });
+  }
+});
