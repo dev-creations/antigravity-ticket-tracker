@@ -1961,7 +1961,7 @@ function cmdInitKnowledge(workspaceRoot, flags) {
     ? `| \`${slug}\` | Planned | Short one-line summary of ${slug}. | [features/${slug}.md](features/${slug}.md) |`
     : `<!-- | \`auth\` | Planned | User sign-in and session rotation. | [features/auth.md](features/auth.md) | -->`;
   const targets = [
-    { rel: "Product.md", content: `# ${projectName}\n\n## Vision\n- **[PG-001] Core Vision:** Describe the core problem this project solves and the target outcome in 1-2 sentences.\n\n## Target Users\n- Primary user or operator persona and what they accomplish.\n\n## Core Differentiators\n1. **[PG-002] Core Capability:** Key capability or invariant that differentiates this project and must never regress.\n2. **[PG-003] Operational Edge:** Second core advantage or workflow guarantee for users and agents.\n\n## Success Metrics\n- **[PG-004] Primary Outcome:** Measurable signal proving the product delivers on \`PG-001\`.\n\n## Non-Goals\n- Explicitly out-of-scope features or abstractions to avoid.\n` },
+    { rel: "Product.md", content: `# ${projectName}\n\n## Vision\n- **[PG-001] Core Vision:** Describe the core problem this project solves and the target outcome in 1-2 sentences.\n\n## Target Users\n- **[PG-002] Primary Operator:** Primary user or operator persona and what they accomplish.\n\n## Core Differentiators\n1. **[PG-003] Core Capability:** Key capability or invariant that differentiates this project and must never regress.\n2. **[PG-004] Operational Edge:** Second core advantage or workflow guarantee for users and agents.\n\n## Success Metrics\n- **[PG-005] Primary Outcome:** Measurable signal proving the product delivers on \`PG-001\`.\n\n## Non-Goals\n- Explicitly out-of-scope features or abstractions to avoid.\n` },
     { rel: "Principles.md", content: `# Engineering Principles\n\n> Keep rules short and actionable. Stable \`PR-NNN\` IDs let tickets and feature docs cite guardrails directly. Graduate recurring \`.tickets/memory.json\` lessons here or into mechanical checks.\n\n- **[PR-001] Deterministic Verification:** Verify every change deterministically before marking work \`DONE\`.\n- **[PR-002] Mechanical Checks Over Prose:** Prefer mechanical checks (types, linters, contract tests) over prose documentation.\n- **[PR-003] Focused Diffs, Zero Slop:** Keep diffs focused, bounded, and free of unsolicited scratch files or comment dumps.\n- **[PR-004] Test Integrity:** Never weaken tests or suppress diagnostics to make a gate pass.\n- **[PR-005] Real Human Gates:** Escalate genuine product/UX trade-offs via \`NEEDS_DECISION\` with concrete options.\n- **[PR-006] Crisp UI Copy (Zero Surface Slop):** Every visible label, badge, or subtitle must inform a decision or trigger an action — never leak internal plumbing/enums (e.g. backend adapter names, protocol names) or filler descriptions into primary chrome; move low-frequency metadata to secondary tabs or tooltips.\n` },
     { rel: "Features.md", content: `# Features\n\n> Index of project features. Load \`features/<slug>.md\` only when working on a ticket for that feature.\n\n| Feature | Status | Summary | Doc |\n| --- | --- | --- | --- |\n${featureRow}\n` },
   ];
@@ -2182,6 +2182,8 @@ function cmdSyncYanluo(workspaceRoot, flags) {
     if (
       !src.startsWith("yanluo:") ||
       src.startsWith("yanluo:gap:") ||
+      src.startsWith("yanluo:audit-tests:") ||
+      src.startsWith("yanluo:snapshot:") ||
       t.fields.status === "DONE" ||
       activeFailureKeys.has(src)
     ) {

@@ -314,6 +314,10 @@ test("sync-yanluo imports failures idempotently, enriches base_url, and resolves
     assert.equal(second.added.length, 0);
     assert.deepEqual(second.updated, ["T-001", "T-002"]);
 
+    // Audit-tests and snapshot-drift tickets must NOT be auto-closed by passing last-run.json
+    runCli(["add", "--cwd", dir, "--title", "Fix slop finding", "--source", "yanluo:audit-tests:assertion_free_test:tests/a.test.ts:1", "--verify", "`yanluo audit-tests .`"]);
+    runCli(["add", "--cwd", dir, "--title", "Review snapshot drift", "--source", "yanluo:snapshot:removed:POST /api/orders", "--verify", "`yanluo check . --snapshot`"]);
+
     // Now simulate a passing Yanluo run and resolve tickets
     fs.writeFileSync(
       lastRunPath,
@@ -331,6 +335,9 @@ test("sync-yanluo imports failures idempotently, enriches base_url, and resolves
       runCli(["sync-yanluo", "--cwd", dir, "--resolve-passing", "--json"])
     );
     assert.deepEqual(resolved.resolved, ["T-001", "T-002"]);
+    const afterList = JSON.parse(runCli(["list", "--cwd", dir, "--json"])).tickets;
+    assert.equal(afterList.find((t) => t.id === "T-003").fields.status, "OPEN");
+    assert.equal(afterList.find((t) => t.id === "T-004").fields.status, "OPEN");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -1478,9 +1485,10 @@ test("init-knowledge scaffolds lean Product/Principles/Features/feature docs wit
     const principlesMd = fs.readFileSync(path.join(dir, "Principles.md"), "utf8");
     const featureMd = fs.readFileSync(path.join(dir, "features", "auth.md"), "utf8");
     assert.match(productMd, /## Vision[\s\S]+- \*\*\[PG-001\]/);
-    assert.match(productMd, /## Core Differentiators[\s\S]+1\. \*\*\[PG-002\]/);
-    assert.match(productMd, /2\. \*\*\[PG-003\]/);
-    assert.match(productMd, /## Success Metrics[\s\S]+- \*\*\[PG-004\]/);
+    assert.match(productMd, /## Target Users[\s\S]+- \*\*\[PG-002\]/);
+    assert.match(productMd, /## Core Differentiators[\s\S]+1\. \*\*\[PG-003\]/);
+    assert.match(productMd, /2\. \*\*\[PG-004\]/);
+    assert.match(productMd, /## Success Metrics[\s\S]+- \*\*\[PG-005\]/);
     assert.match(principlesMd, /^- \*\*\[PR-001\]/m);
     assert.match(principlesMd, /^- \*\*\[PR-005\]/m);
     assert.match(principlesMd, /^- \*\*\[PR-006\] Crisp UI Copy/m);
