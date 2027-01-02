@@ -88,3 +88,14 @@
 - **budget:** 45 min · diff <= 350 lines
 - **ref:** skills/ · plugin.json · README.md
 - **notes:** Completes the Software Factory skill suite in ticket-tracker.
+
+## T-007 · Add idle agent TTL expiry and explicit agent unregister command
+- **status:** OPEN
+- **priority:** P1
+- **source:** session
+- **goal:** Auto-evict idle agents from .tickets/agents.json once inactive longer than agentIdleTtlMin (default 15 min) while preserving their history in recent_handovers, and support explicit deregistration via tickets.mjs agents unregister <id> and --unregister on complete/release.
+- **constraints:** Never drop active/working agents or recent_handovers; zero external dependencies.
+- **verify:** `node --test test/*.test.mjs && agy plugin validate --strict .`
+- **budget:** 30 min · diff <= 250 lines
+- **ref:** scripts/lib/agents.mjs · scripts/lib/workspace.mjs · scripts/tickets.mjs
+- **notes:** Pairs with Yanluo T-008: prevents ephemeral per-ticket subagents from piling up as permanent grey idle avatars.
