@@ -1483,6 +1483,7 @@ test("init-knowledge scaffolds lean Product/Principles/Features/feature docs wit
     assert.match(productMd, /## Success Metrics[\s\S]+- \*\*\[PG-004\]/);
     assert.match(principlesMd, /^- \*\*\[PR-001\]/m);
     assert.match(principlesMd, /^- \*\*\[PR-005\]/m);
+    assert.match(principlesMd, /^- \*\*\[PR-006\] Crisp UI Copy/m);
     assert.match(fs.readFileSync(path.join(dir, "Features.md"), "utf8"), /\| `auth` \| Planned \|/);
     assert.match(featureMd, /## Justification[\s\S]+PG-001[\s\S]+PR-001/);
     assert.match(featureMd, /```mermaid[\s\S]+stateDiagram-v2/);
@@ -1500,6 +1501,7 @@ test("init-knowledge scaffolds lean Product/Principles/Features/feature docs wit
     assert.deepEqual(forced.overwritten, ["Product.md", "Principles.md", "Features.md"]);
     assert.match(fs.readFileSync(path.join(dir, "Product.md"), "utf8"), /\[PG-001\]/);
     assert.match(fs.readFileSync(path.join(dir, "Principles.md"), "utf8"), /\[PR-001\]/);
+    assert.match(fs.readFileSync(path.join(dir, "Principles.md"), "utf8"), /\[PR-006\]/);
     assert.equal(JSON.parse(runCliExpectFail(["init-knowledge", "--cwd", dir, "--feature", "../escape", "--json"]).stdout).ok, false);
     const bareDir = mkTempDir("init-bare");
     try {

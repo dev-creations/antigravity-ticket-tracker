@@ -85,6 +85,8 @@ Use `../../scripts/tickets.mjs` relative to this `SKILL.md` file (`--cwd "<works
    - Play through the real workflow you built (CLI command, API flow, or rendered UI) and note any friction via `--painpoint`.
    - Always pass `--walkthrough "<1-2 sentence summary of real steps verified>"` to `complete`.
    - Whenever UI files change (`.tsx`, `.jsx`, `.html`, `.css`, `.vue`, `.svelte`, `*_live.ex`, `*.heex`) or `--ui` is set, capture a real screenshot (`.png`/`.jpg`/`.webp`) and pass `--screenshot <path>` — `complete` copies it into `.tickets/proofs/<T-NNN>/` so proof survives scratch cleanup.
+   - **UI Copy & Chrome Slop review:** Before calling `complete`, inspect the captured screenshot for leaked internal plumbing/enums (e.g., adapter or transport names in headers), redundant subtitles/badges repeating navigation, verbose empty-state walls, or static context that belongs in a secondary tab or tooltip.
+   - Trim or relocate non-actionable chrome and recapture the screenshot before closing so every visible label informs a decision or triggers an action.
 
 6. **Independent Fresh Review (recommended for `P0`/`P1` tickets or diffs > 150 lines):**
    - Delegate a **fresh read-only subagent** (e.g., `research`) that has **not** seen your implementation reasoning.

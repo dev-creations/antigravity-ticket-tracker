@@ -132,3 +132,20 @@
   - `2027-01-02T10:02:55Z` · `agent-plugin-t008` · Adding stable PG-/PR- reference IDs to init-knowledge Product.md and Principles.md scaffolds.
   - `2027-01-02T10:05:13Z` · `agent-plugin-t008` · Walkthrough: Ran init-knowledge --feature billing in a temp workspace, confirmed [PG-001]..[PG-004] in Product.md, [PR-001]..[PR-005] in Principles.md, PG-001/PR-001 justification citation in features/billing.md, and idempotent skip on re-run.
   - `2027-01-02T10:05:13Z` · `agent-plugin-t008` · Embedded stable [PG-001]..[PG-004] and [PR-001]..[PR-005] reference IDs in init-knowledge Product.md/Principles.md templates plus PG-001/PR-001 justification hint in features/<slug>.md, documented PG-NNN/PR-NNN/M-NNN IDs in rules/AGENTS.md rule 8, and extended init-knowledge regression tests (23/23 pass, strict plugin validation pass).
+
+## T-009 · Add UI Copy and Chrome Anti-Slop rule to Principles scaffold, AGENTS.md, and tickets-work
+- **status:** DONE
+- **priority:** P1
+- **source:** session
+- **feature:** anti-slop
+- **goal:** Codify UI Copy Anti-Slop as a default principle ([PR-006]) in tickets.mjs init-knowledge, in rules/AGENTS.md, and as a mandatory screenshot copy/chrome check in skills/tickets-work/SKILL.md so agents remove leaked internal enums/plumbing (like 'Tickets [markdown]', 'SSE'), redundant subtitles, and misplaced static metadata before closing UI tickets.
+- **constraints:** Keep rules crisp and free of prompt bloat; pass node --test and agy plugin validate --strict .
+- **verify:** node --test test/*.test.mjs && agy plugin validate --strict .
+- **budget:** 25 min · diff <= 120 lines
+- **ref:** scripts/tickets.mjs · rules/AGENTS.md · skills/tickets-work/SKILL.md · test/ticket-tracker.test.mjs
+- **proof:** verified_by=tickets.mjs:complete · exit=0 · 21.3s · diff=+6/-2 · walkthrough=ok · review=PASS · 2027-01-02T10:08:36.725Z
+- **notes:** Added [PR-006] Crisp UI Copy (Zero Surface Slop) to init-knowledge Principles.md template, extended rules/AGENTS.md Rule 4 anti-slop discipline with UI copy hygiene, added 2-bullet UI Copy & Chrome Slop screenshot review to skills/tickets-work/SKILL.md Step 5, and added [PR-006] assertions to init-knowledge regression test (23/23 tests pass, strict plugin validation pass, independent P1 review PASS).
+- **log:**
+  - `2027-01-02T10:06:45Z` · `agent-plugin-t009` · Adding UI Copy & Chrome Anti-Slop rule to init-knowledge, AGENTS.md, and tickets-work.
+  - `2027-01-02T10:08:36Z` · `agent-plugin-t009` · Walkthrough: Ran init-knowledge in a clean temp dir and verified [PR-006] Crisp UI Copy renders in Principles.md alongside [PR-001]..[PR-005], plus ran 23/23 unit tests and agy plugin validate --strict.
+  - `2027-01-02T10:08:36Z` · `agent-plugin-t009` · Added [PR-006] Crisp UI Copy (Zero Surface Slop) to init-knowledge Principles.md template, extended rules/AGENTS.md Rule 4 anti-slop discipline with UI copy hygiene, added 2-bullet UI Copy & Chrome Slop screenshot review to skills/tickets-work/SKILL.md Step 5, and added [PR-006] assertions to init-knowledge regression test (23/23 tests pass, strict plugin validation pass, independent P1 review PASS).
